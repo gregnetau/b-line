@@ -1,7 +1,6 @@
 #include "xenithium/kernels/gemm/dense.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -389,19 +388,9 @@ sycl::event dense_gemm_tiles(sycl::queue &q, int rows, const bf16 *x, const Dens
 }
 
 int dense_auto_ksplit(int n, int k) {
-  // XEN_DENSE_MIN_ITEMS / XEN_DENSE_MAX_KS (titan-fastpath, test switches): the work-items the auto k split aims for
-  // (default 512) and its largest split (default 16, at most 32). Another split sums k in another order: not the same bits.
-  static const int min_items = [] {
-    const char *e = std::getenv("XEN_DENSE_MIN_ITEMS");
-    return e && *e ? std::max(1, std::atoi(e)) : kMinItems;
-  }();
-  static const int max_ks = [] {
-    const char *e = std::getenv("XEN_DENSE_MAX_KS");
-    return e && *e ? std::clamp(std::atoi(e), 1, 32) : kMaxKSplit;
-  }();
   const int tiles = n / kW, groups = std::max(1, k / kGroup);
   int ks = 1;
-  while (ks < max_ks && tiles * ks < min_items && ks * 2 <= groups) ks *= 2;
+  while (ks < kMaxKSplit && tiles * ks < kMinItems && ks * 2 <= groups) ks *= 2;
   return ks;
 }
 
