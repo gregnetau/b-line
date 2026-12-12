@@ -805,6 +805,7 @@ class Model {
     double moe[kMaxCards][4] = {};           // [card] MoE: router | route | experts (gate_up, down) | combine + all-reduce
     double qsa[kMaxCards][static_cast<int>(kernels::QsaStage::kCount)] = {};  // [card][stage] QSA (kernels::qsa_stage_name)
     double gdn[kMaxCards][4] = {};           // [card] GDN: qkvz | core | out | sum (the cross-card reduce)
+    double hcm[kMaxCards][3] = {};           // [card] layer mixers: norm | down | up (+ owner share)
     int launches[kMaxCards][StepProfile::kParts] = {};  // [card][part] in the last replayed graph (its nodes; the stamps excluded)
     double ghz = 0;                          // the GPU timestamp clock (card 0, mean over the steps)
   };
@@ -1355,6 +1356,8 @@ class Model {
   static constexpr int kMarkQsa = kMarkMoeLast - 1, kMarkQsaLast = kMarkQsa - (kernels::kQsaStamped - 1);
   // (titan-fastpath) the GDN layer's qkvz | core | out (kMarkGdn - j, j < kGdnStamped); the sum is the rest of the module
   static constexpr int kMarkGdn = kMarkQsaLast - 1, kMarkGdnLast = kMarkGdn - (kernels::kGdnStamped - 1);
+  // (titan-fastpath) a layer mixer's norm | down (kMarkHc - j, j < 2); up (+ the owner share) is the rest
+  static constexpr int kMarkHc = kMarkGdnLast - 1, kMarkHcLast = kMarkHc - 1;
   bool dsprof_ = false;
   int dec_owner_min_rows_ = kDecOwnerMinRows;  // XEN_DEC_OWNER_MIN_ROWS (default 6 = kDecOwnerMinRows)
   bool skip_final_res_share_ = false;          // XEN_DEC_SKIP_FINAL_RES_SHARE=1 (no MTP: skip unused 4-stream residual share at dec_final_mix)

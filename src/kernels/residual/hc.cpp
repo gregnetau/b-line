@@ -133,7 +133,9 @@ HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st
   e.norm = pair ? hc_pair_combine_norm(q, s, rows, *pair, res, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
                 : path == HcPath::three ? hc_combine_norm_fast(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
                                         : hc_combine_norm(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn);
+  if (sc.stamps) stamp(q, sc.stamps + 0);  // XEN_DEC_PROFILE: norm | down | up (in-order queue)
   e.down = dense_gemm(q, rows, sc.xn, w.down, lora, down_ksplit);
+  if (sc.stamps) stamp(q, sc.stamps + 1);
   st.lcur ^= 1;
   st.lora_ld = w.down.n;
   if (path != HcPath::unfused) {

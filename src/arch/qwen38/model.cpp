@@ -2353,10 +2353,12 @@ void Model::dec_owner_init() {
 
 k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
+  k::HcScratch hsc = head_->scratch(c);
+  hsc.stamps = dec_inner_stamps(c, kMarkHc, 2);  // XEN_DEC_PROFILE: norm | down | up
   if (!dec_by_owner(rows))
-    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, 0, 0, m.pair);
+    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, hsc, m.out, k::HcPath::three, 0, 0, m.pair);
   if (m.pair) throw std::logic_error("qwen38 model: a pending pair sum in a mixer of rows by owner");
-  k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
+  k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, hsc, m.out);
   // the copy path's buffers: every card's xa, or every card's xm
   const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
   const k::OwnerShare share = share_into(*m.share, nc_, [&](int d) { return xa ? cards_[static_cast<size_t>(d)]->xa : cards_[static_cast<size_t>(d)]->xm; });
@@ -2967,6 +2969,15 @@ void Model::dec_finish() {
     std::fprintf(stderr, "%s\n", line.c_str());
     line = "decode stamps, GDN stages (ms per step, card 0 / 1):";
     static const char *gdn_n[] = {"qkvz", "core", "out", "sum"};
+    {
+      std::string hl = "decode stamps, layer mixers (ms per step, card 0 / 1):";
+      static const char *hc_n[] = {"norm", "down", "up + share"};
+      for (int st = 0; st < 3; ++st) {
+        std::snprintf(b, sizeof b, " %s %.3f / %.3f;", hc_n[st], d.hcm[0][st] / d.steps, d.hcm[1][st] / d.steps);
+        hl += b;
+      }
+      std::fprintf(stderr, "%s\n", hl.c_str());
+    }
     for (int st = 0; st < 4; ++st) {
       std::snprintf(b, sizeof b, " %s %.3f / %.3f;", gdn_n[st], d.gdn[0][st] / d.steps, d.gdn[1][st] / d.steps);
       line += b;
@@ -3012,6 +3023,11 @@ void Model::dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards],
         dp_.gdn[c][kMarkGdn - p] += v;
       } else if (p == StepProfile::gdn && prev == kMarkGdnLast) {
         dp_.gdn[c][k::kGdnStamped] += v;  // the cross-card sum (or nothing with XEN_HC_PAIR_NORM)
+      } else if (p <= kMarkHc && p >= kMarkHcLast) {  // a layer mixer's norm | down
+        dp_.ms[c][StepProfile::hc] += v;
+        dp_.hcm[c][kMarkHc - p] += v;
+      } else if (p == StepProfile::hc && prev == kMarkHcLast) {
+        dp_.hcm[c][2] += v;  // up (+ the owner share)
       }
     }
     dp_.span[c] += ms(0, marks[c].size() - 1);

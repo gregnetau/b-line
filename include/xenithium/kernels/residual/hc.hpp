@@ -101,6 +101,8 @@ struct HcScratch {
   hc_bf16 *xn = nullptr;  // [4][S * hidden]
   hc_bf16 *s = nullptr;  // unfused path only: [4][lowrank]
   float *gate = nullptr;  // unfused path only: [4][S * hidden]
+  // XEN_DEC_PROFILE (titan-fastpath): 2 stamp words hc_mixer_at writes after its norm and down launches (null: none)
+  uint64_t *stamps = nullptr;
 };
 enum class HcPath : uint8_t {
   unfused,  // 5 launches: combine+norm, down, silu, up, gate mix (SYCL element-wise)
