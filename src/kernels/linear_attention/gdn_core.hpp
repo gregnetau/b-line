@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdlib>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -18,6 +19,14 @@ constexpr int kD = kGdnDim;  // 128
 // Value rows of S per work-item (32 items per head).
 constexpr int kVR = 4;
 constexpr int kOutKSplit = 8;  // out_proj [hidden][val_w]: its k split
+// XEN_GDN_VR2 (titan-fastpath): the most sequences a step may hold for the 64-item core (0 / unset: never)
+inline int gdn_vr2_max_seqs() {
+  static const int v = [] {
+    const char *e = std::getenv("XEN_GDN_VR2");
+    return e && *e ? std::atoi(e) : 0;
+  }();
+  return v;
+}
 // The committed S's store: past L2, through L1 as a stream. Where device memory is compressed (the runtime's default
 // on host kernel 7.2.7 at any card count; on 7.0 with one card visible) an L1- and L2-uncached store runs ~4x slower:
 // the core at 16 x 1 on one TP4 card, 211 us a layer with both uncached against 58 with this pair (59-60 with either
@@ -86,9 +95,13 @@ template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE = false
 sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                  bf16 *core_out) {
   constexpr int kItems = kD / VR;
+  // The a / b projection's partials: always the 4-row-item core's 32 items and k order, whatever VR (titan-fastpath:
+  // the VR 2 core keeps its bits; items past 32 skip this part)
+  constexpr int kAbItems = kD / kVR;
+  static_assert(kItems >= kAbItems, "gdn core: VR <= kVR");
   constexpr int kM = KM, kTMax = 2 * KM;  // rows per segment this instance stages (4, or 8)
   constexpr int kAbW = 16;  // k elements per a / b load
-  constexpr int kStageF = 2 * kM * 3 * kD, kConvF = kTMax * 3 * kD, kOF = kM * kD, kAbF = kItems * 2 * kM;
+  constexpr int kStageF = 2 * kM * 3 * kD, kConvF = kTMax * 3 * kD, kOF = kM * kD, kAbF = kAbItems * 2 * kM;
   // TREE: + one saved state of the head (aux bit 48: a tree's only saved row) after the rest. Not
   // in the 16-row instance (its stage and conv rows fill the shared local memory: every saved state goes to tree_S)
   constexpr bool kSaveSlm = TREE && KM <= 8;
@@ -178,7 +191,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           pb = pab.template select<kM, 1>(kM);
         }
         const float al = static_cast<float>(alog[hv]), db = static_cast<float>(dtb[hv]);
-        {
+        if (i < kAbItems) {
           esimd::simd<float, kAbW> acc[2 * kM];
 #pragma unroll
           for (int j = 0; j < 2 * kM; ++j) acc[j] = 0.f;
@@ -187,7 +200,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             esimd::simd<bf16, ABI * kAbW> la, lb, lx[NR];
 #pragma unroll
             for (int j = 0; j < ABI; ++j) {
-              const int k0 = i * kAbW + j * kItems * kAbW;
+              const int k0 = i * kAbW + j * kAbItems * kAbW;
               la.template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(pwa + k0);
               lb.template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(pwb + k0);
 #pragma unroll
@@ -205,7 +218,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             }
           } else {
 #pragma unroll 4
-            for (int k0 = i * kAbW; k0 < H; k0 += kItems * kAbW) {
+            for (int k0 = i * kAbW; k0 < H; k0 += kAbItems * kAbW) {
               const esimd::simd<float, kAbW> va = esimd::block_load<bf16, kAbW>(pwa + k0), vb = esimd::block_load<bf16, kAbW>(pwb + k0);
 #pragma unroll
               for (int r = 0; r < NR; ++r) {
@@ -314,7 +327,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         // ---- 2: gates ----
         esimd::simd<float, 2 * kM> abn(0.f);  // new rows: a0..a3 | b0..b3 (bf16 values)
 #pragma unroll
-        for (int p = 0; p < kItems; ++p) abn += esimd::slm_block_load<float, 2 * kM>(slm_off(kAbBase + p * 2 * kM));
+        for (int p = 0; p < kAbItems; ++p) abn += esimd::slm_block_load<float, 2 * kM>(slm_off(kAbBase + p * 2 * kM));
         abn = round_bf16<2 * kM>(abn);
         if (i == 0) {
 #pragma unroll
@@ -456,7 +469,13 @@ sycl::event core_abi(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   if (s.hidden == 8 * kPerIter) return core<kVR, SWISH, NR, NP, 8, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
   // Qwen4-35B-A3B (hidden 2048, sigmoid gate): the a|b loads in the step-0 block, as for the 27B's 5120 (titan-fastpath).
   if constexpr (!SWISH)
-    if (s.hidden == 4 * kPerIter) return core<kVR, SWISH, NR, NP, 4, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
+    if (s.hidden == 4 * kPerIter) {
+      // XEN_GDN_VR2=N (titan-fastpath): steps of up to N sequences run 64 items per head (2 value rows each) instead of
+      // 32: few sequences leave half of each Xe core's threads idle. The same bits (the a | b partials keep 32 items).
+      const int nseg = st.seg ? seg_count(rows, st.seg_rows) : 1;
+      if (nseg <= gdn_vr2_max_seqs()) return core<2, SWISH, NR, NP, 4, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
+      return core<kVR, SWISH, NR, NP, 4, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
+    }
   return core<kVR, SWISH, NR, NP, 0, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
 }
 template <bool SWISH, int KM>
