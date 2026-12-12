@@ -454,6 +454,9 @@ sycl::event core_abi(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   constexpr int kPerIter = (kD / kVR) * 16;  // a / b elements per iteration of the work-group
   if (s.hidden == 10 * kPerIter) return core<kVR, SWISH, NR, NP, 10, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
   if (s.hidden == 8 * kPerIter) return core<kVR, SWISH, NR, NP, 8, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
+  // Qwen4-35B-A3B (hidden 2048, sigmoid gate): the a|b loads in the step-0 block, as for the 27B's 5120 (titan-fastpath).
+  if constexpr (!SWISH)
+    if (s.hidden == 4 * kPerIter) return core<kVR, SWISH, NR, NP, 4, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
   return core<kVR, SWISH, NR, NP, 0, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
 }
 template <bool SWISH, int KM>

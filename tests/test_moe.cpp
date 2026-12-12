@@ -431,7 +431,9 @@ void test_route_record(xenithium::Fabric &f) {
   constexpr Layout kLayouts[] = {{512, 4, 0, true, "512 experts, TP"},
                                  {512, 2, 1, false, "512 experts, EP card 1 of 2"},
                                  {392, 1, 0, true, "392 experts (not whole lanes)"},
-                                 {1024, 4, 2, true, "1,024 experts, TP"}};
+                                 {1024, 4, 2, true, "1,024 experts, TP"},
+                                 {256, 2, 0, true, "256 experts, TP (Qwen4: the 16-key instance)"},
+                                 {256, 2, 1, false, "256 experts, EP card 1 of 2 (the 16-key instance)"}};
   constexpr int kTopk = 10;
   constexpr uint8_t kFill = 0xA5;
   std::mt19937 rng(337u);

@@ -1888,12 +1888,18 @@ sycl::event route_shape(sycl::queue &q, const MoeShape &s, int rows, const float
   using F = std::false_type;
   using P32 = std::integral_constant<int, 32>;
   using PB = std::integral_constant<int, kBig>;
+  // Qwen4-35B-A3B's 256 experts: 16 keys a lane, every key live (P32 would carry 16 dead keys a lane through each of the
+  // top-k passes). Same picks and weights as P32: the keys are unique and lane j still holds pick j. titan-fastpath.
+  using P16 = std::integral_constant<int, 16>;
+  const bool exact16 = s.experts == 16 * kRouteLanes;
   if constexpr (kM <= kMoeCpuRows) {  // the CPU path's launches
     if (cpu.mail) {
+      if (exact16) return go(P16{}, T{}, T{});
       if (s.experts <= 32 * kRouteLanes) return full ? go(P32{}, T{}, T{}) : go(P32{}, T{}, F{});
       return full ? go(PB{}, T{}, T{}) : go(PB{}, T{}, F{});
     }
   }
+  if (exact16) return go(P16{}, F{}, T{});
   if (s.experts <= 32 * kRouteLanes) return full ? go(P32{}, F{}, T{}) : go(P32{}, F{}, F{});
   return full ? go(PB{}, F{}, T{}) : go(PB{}, F{}, F{});
 }
