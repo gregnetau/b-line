@@ -151,6 +151,57 @@ alternating repeats each:
 Draft trees past 7 nodes are refused (`--drafter-tree 0..7`); `XEN_SEG_ROWS=8` is neutral (c1 247, c4 507, c16 805,
 codeedit 613) and frees no KV (the pool stays 1,825,984 tokens).
 
+## Rounds 9-15: what else was tried
+
+| Change | Result | Output |
+|---|---|---|
+| Compute runtime 26.40 + IGC 2.42 (the host's, mounted over the image's 26.35 / 2.41) | c4 500-513 vs 513, c16 807-817 vs 795-796, c1 / codeedit noise: neutral | identical |
+| Auto k split aiming at 1,024 / 2,048 items (max split 32; reverted switch `070a2bd`) | qkvz -0.07 ms a step, QSA projections and mixer GEMMs slower; c4 466-509 vs 507-514 | differs (sum order) |
+| `XEN_HC_PAIR_NORM=1` (GDN / QSA sums in the MLP mixer's norm) | codeedit 603-607 vs 617-626, c16 785-795 vs 794-808 | identical |
+| `XEN_PREFILL_MOE=w4a8` | prefill +5.6 % (8,518 vs 8,064 at 4k) | KL 0.021, top-1 93.8 %, ppl 3.011 -> 3.046 |
+| `XEN_PREFILL_WIRE=bf16` | prefill +0.7 % | KL 0.020, top-1 93.7 %, ppl -> 3.050 |
+| The candidate (tap 1, rows 32, uncompressed) | - | KL 0, every one of 11,392 prompt rows identical |
+
+KL: `kl_dump.py` / `kl_cmp.py` (titan) take the top-20 prompt log-probs of four fixed texts (11,392 positions: C++, two
+docs, C++ engine code) from each leg and compare them with the production settings: mean KL(prod || leg) on prod's top 20
+plus the tail mass, top-1 agreement, ppl of the texts' own next tokens. Two runs of the production settings give KL 0
+(deterministic). The bf16 prompt wire's KL is a stand-in for the bf16 decode wire's (+2-3 % decode), which these dumps
+cannot see.
+
+## The proposed production change
+
+Three lines in each copy's settings file (`prod-a.env`, `prod-b.env`) and a restart, no image or command change:
+
+```
+XEN_DRAFTER_FEAT_TAP=1
+XEN_STEP_ROWS=32
+XEN_UNCOMPRESSED=all
+```
+
+Checked as env lines alone (no CLI flags) on the stock image: the log shows the attention-input tap, 32-row steps and
+uncompressed allocations; greedy texts identical to base. Alternating legs, one TP2 copy:
+
+| | c1 | c4 | c16 | codeedit | pp4096 |
+|---|---:|---:|---:|---:|---:|
+| production settings (2 runs) | 192-197 | 399-406 | 558-562 | 396-397 | 8,030 |
+| the three lines (2 runs) | 222-242 | 503-516 | 794-796 | 617-620 | 8,111 |
+| | +13-25 % | +26 % | +42 % | +56 % | +1 % |
+
+Long context (round 7): decode +21 % at 29k tokens, +35 % at 87k.
+
+Agent-traffic replay (round 16; `replay_bline.py`: 4 agents, 75k -> 118k-token conversations resent each turn with
+~4.2k new tokens, up to 1,536 reply tokens with reasoning at temperature 0.6, 10 minutes, byte-identical prompts in both
+legs; the shape measured from the production OpenHands traffic):
+
+| | requests | agg tok/s | per-request tok/s | accept | tokens per step | TTFT mean / p90 | prefix hit |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| production settings | 123 | 275.4 | 107.5 | 38.6 % | 2.26 | 1.30 / 1.95 s | 94.9 % |
+| the three lines | 152 | 335.1 (+22 %) | 150.1 (+40 %) | 49.9 % | 3.14 | 1.30 / 1.85 s | 94.9 % |
+
+`apply-fastpath.sh` / `revert-fastpath.sh` (titan,
+`/mnt/ai_data/bline/fastpath`) back up the env files and restart copy B, then copy A once it is idle (the router skips a
+copy that is down).
+
 ## Drafter research (no download yet)
 
 Other DFlash 2 drafters for Qwen4-35B-A3B on Hugging Face, same shape as RadixArk's (5 layers, block 8, 395M, BF16):
