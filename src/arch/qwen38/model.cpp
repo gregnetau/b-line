@@ -2495,7 +2495,9 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         g.accept_max = accept_max;
         g.commit = gdn_commit;
         g.tree = gdn_tree, g.tree_S = K.tree_S;
-        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, K.gsc, pair_wire, pair_parity_, att_out);
+        k::GdnScratch gsc = K.gsc;
+        gsc.stamps = dec_inner_stamps(c, kMarkGdn, k::kGdnStamped);  // XEN_DEC_PROFILE: the layer's stages
+        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, att_out);
         att_part[c] = K.gsc.partial;
         mark(c, StepProfile::gdn, e.qkvz, e.reduce);
         dec_stamp(c, StepProfile::gdn);
@@ -2955,6 +2957,21 @@ void Model::dec_finish() {
       line += b;
     }
     std::fprintf(stderr, "%s\n", line.c_str());
+    // (titan-fastpath) the MoE split (collected above, not printed upstream) and the GDN stages
+    line = "decode stamps, MoE split (ms per step, card 0 / 1):";
+    static const char *moe_n[] = {"router", "route", "experts", "combine + all-reduce"};
+    for (int st = 0; st < 4; ++st) {
+      std::snprintf(b, sizeof b, " %s %.3f / %.3f;", moe_n[st], d.moe[0][st] / d.steps, d.moe[1][st] / d.steps);
+      line += b;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    line = "decode stamps, GDN stages (ms per step, card 0 / 1):";
+    static const char *gdn_n[] = {"qkvz", "core", "out", "sum"};
+    for (int st = 0; st < 4; ++st) {
+      std::snprintf(b, sizeof b, " %s %.3f / %.3f;", gdn_n[st], d.gdn[0][st] / d.steps, d.gdn[1][st] / d.steps);
+      line += b;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
     dec_profile_reset();
   }
 }
@@ -2990,6 +3007,11 @@ void Model::dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards],
         dp_.qsa[c][kMarkQsa - p] += v;
       } else if (p == StepProfile::qsa && prev == kMarkQsaLast) {
         dp_.qsa[c][static_cast<int>(k::QsaStage::out)] += v;
+      } else if (p <= kMarkGdn && p >= kMarkGdnLast) {  // the GDN layer's qkvz | core | out
+        dp_.ms[c][StepProfile::gdn] += v;
+        dp_.gdn[c][kMarkGdn - p] += v;
+      } else if (p == StepProfile::gdn && prev == kMarkGdnLast) {
+        dp_.gdn[c][k::kGdnStamped] += v;  // the cross-card sum (or nothing with XEN_HC_PAIR_NORM)
       }
     }
     dp_.span[c] += ms(0, marks[c].size() - 1);

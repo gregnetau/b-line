@@ -116,7 +116,10 @@ struct GdnScratch {
   gdn_bf16 *core = nullptr;  // [8][val_w] (the row shape's rows)
   float *partial = nullptr;  // [8][hidden]
   float *y = nullptr;  // [8][qkvz.n]: the step's projections (several sequences only)
+  // XEN_DEC_PROFILE: kGdnStamped stamp words gdn_decode writes after its qkvz, core and out launches (null: none)
+  uint64_t *stamps = nullptr;
 };
+inline constexpr int kGdnStamped = 3;  // stamp words gdn_decode writes (qkvz | core | out; the sum is the rest)
 
 struct GdnEvents {
   sycl::event qkvz, core, out, reduce;

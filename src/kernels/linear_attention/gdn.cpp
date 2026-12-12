@@ -70,9 +70,12 @@ GdnEvents gdn_decode(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   float *yproj = st.seg ? sc.y : st.y[parity];
   e.qkvz = w.qkvz4.w ? w4a16_gemm_rows(q, rows, x, w.qkvz4.w, w.qkvz4.scales, yproj, w.qkvz4.n, w.qkvz4.k, qkvz_ks)
                      : dense_gemm(q, rows, x, w.qkvz, yproj, qkvz_ks);
+  if (sc.stamps) stamp(q, sc.stamps + 0);  // XEN_DEC_PROFILE: the stages (in-order queue: each stamp follows its launch)
   e.core = s.swish ? core_launch<true>(q, s, rows, x, w, st, parity, sc.y, sc.core) : core_launch<false>(q, s, rows, x, w, st, parity, sc.y, sc.core);
+  if (sc.stamps) stamp(q, sc.stamps + 1);
   e.out = w.out4.w ? w4a16_gemm_rows(q, rows, sc.core, w.out4.w, w.out4.scales, sc.partial, w.out4.n, w.out4.k, out_ks)
                    : dense_gemm(q, rows, sc.core, w.out, sc.partial, out_ks > 0 ? out_ks : kOutKSplit);
+  if (sc.stamps) stamp(q, sc.stamps + 2);
   if (!out) {  // the sum is left to the next mixer (hc_pair_combine_norm reads sc.partial)
     e.reduce = e.out;
     return e;
