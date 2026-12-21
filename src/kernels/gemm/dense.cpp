@@ -424,6 +424,14 @@ sycl::event dense_prompt_pair(sycl::queue &q, int rows, const bf16 *x, const Den
 }
 
 sycl::event dense_prompt_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ksplit) {
+  if (rows > 1024 && w.valid()) {  // large prefill batches: run in 1024-row slices
+    sycl::event ev;
+    for (int r0 = 0; r0 < rows; r0 += 1024) {
+      const int n = std::min(1024, rows - r0);
+      ev = dense_prompt_gemm(q, n, x + static_cast<size_t>(r0) * w.k, w, y + static_cast<size_t>(r0) * w.n, ksplit);
+    }
+    return ev;
+  }
   if (rows < 1 || rows > 1024 || !w.valid()) throw std::invalid_argument("invalid dense prompt shape");
   int ks = ksplit <= 0 ? dense_auto_ksplit(w.n, w.k) : ksplit;
   ks = std::clamp(ks, 1, std::max(1, w.k / kGroup));

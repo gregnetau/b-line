@@ -4145,7 +4145,7 @@ public:
     ensure(arch::nemochonk::context_supported(ctx_, 128), "unsupported context");
     is_pack_ = std::filesystem::exists(std::filesystem::path(cfg.dir) / "trunk.safetensors");
     vpc_ = kVocab / C_;
-    batch_ = env_int("XEN_NEMO_BATCH", 512, 1, 1024);
+    batch_ = env_int("XEN_NEMO_BATCH", 512, 1, 4096);  // cap raised 1024 -> 4096 (dense prompt GEMMs slice at 1024 rows; scratch scales with it)
     chunk_ = cfg.chunk > 0 ? cfg.chunk : env_int("XEN_NEMO_CHUNK", 4096, 128, 16384);
     dsa_tile_ = (ctx_ > 262144) ? 16 : std::min(batch_, kDsaSeg);
     copy_max_rows_ = std::min(16, batch_);
