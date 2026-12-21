@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -69,6 +70,13 @@ class EngineModel final : public core::StepModel {
   void begin(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   int32_t prefill_pick() override;
+  // Split prompt calls (XEN_MUSE_PARTS=1, TP4 wave path; the qwen38 4-card scheme): a call runs in parts of whole layers,
+  // the engine's decode steps of other slots between them. Off (the default): prefill_layers() = 0.
+  int prefill_layers() const override;
+  bool prefill_long_parts() const override;
+  void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
+  bool prefill_advance(int layers) override;
+  void prefill_abort() override;
   void prefill_logits(std::vector<float> &row) override;
   void step(const std::vector<int> &slots, const int32_t *tokens) override;
   void picks(int rows, int32_t *out) override;
@@ -134,6 +142,7 @@ class EngineModel final : public core::StepModel {
 
  private:
   struct Impl;
+  void prefill_post(int slot, int n, int64_t p0, const std::chrono::steady_clock::time_point *tc0, std::chrono::steady_clock::time_point tc1);
   std::unique_ptr<Impl> impl_;
 };
 

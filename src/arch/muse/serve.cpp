@@ -136,7 +136,15 @@ class Backend final : public serve::Backend {
   }
   core::StepModel &step_model() override { return *model_; }
   int64_t vocab() const override { return model_->vocab(); }
-  double prefill_part_ms() const override { return 0.0; }
+  // XEN_MUSE_PARTS=1: split prompt calls of about XEN_MUSE_PART_MS (default 90, qwen38's four-card value) while others decode
+  // (EngineModel::prefill_begin); --prefill-part-ms overrides. Off: 0 (no split calls).
+  double prefill_part_ms() const override {
+    const char *pe = std::getenv("XEN_MUSE_PARTS");
+    if (!pe || std::atoi(pe) <= 0) return 0.0;
+    const char *pm = std::getenv("XEN_MUSE_PART_MS");
+    const double v = pm ? std::atof(pm) : 90.0;
+    return v > 0 ? v : 90.0;
+  }
   server::MediaHook *media() override { return media_hook_.get(); }
   std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
   void start(core::BatchEngine &engine, const text::Tokenizer &, bool warm) override {
