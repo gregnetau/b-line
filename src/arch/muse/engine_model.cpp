@@ -3274,7 +3274,7 @@ bool EngineModel::prefill_advance(int layers) {
       m.lane_check();
     }
   } catch (...) {
-    m.part.active = false;
+    prefill_abort();  // drains the cards first: no kernel of this part may still run when the next prompt call reuses the buffers
     throw;
   }
   m.part.l = l1;
@@ -3293,7 +3293,7 @@ void EngineModel::prefill_abort() {
   for (auto &L : m.lx) {
     try { if (L.side) L.side->wait(); } catch (...) {}
   }
-  m.part.active = false;  // the slot's position is unchanged (the rows written past it are dropped with the slot's begin())
+  m.part = Impl::PartRun{};  // (and its image spans) the slot's position is unchanged (the rows written past it are dropped with the slot's begin())
 }
 
 int32_t EngineModel::prefill_pick() { return impl_->last_pick; }
