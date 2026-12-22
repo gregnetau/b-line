@@ -1,5 +1,9 @@
 #include "xenithium/arch/qwen38/gdn.hpp"
 
+#include "xenithium/arch/qwen38/dense_hint.hpp"
+#include "xenithium/load/dense_store.hpp"
+#include "xenithium/rt/fabric.hpp"
+
 #include <stdexcept>
 #include <string>
 
@@ -14,6 +18,7 @@ GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
     g.layers.push_back(l);
     for (int c = 0; c < cards; ++c) {
       const auto s = g.shape_of(c);
+      const bool igpu = card_integrated(dense.fabric().ze_device(static_cast<size_t>(c)));  // streamed_for (dense_hint.hpp)
       const std::string L = std::string(kPrefix) + "layers." + std::to_string(l) + ".linear_attn.";
       auto raw = [&](const char *t) { return reinterpret_cast<const kernels::gdn_bf16 *>(dense.at(c, L + t).ptr); };
       kernels::GdnWeights w;
@@ -33,9 +38,9 @@ GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
         return m;
       };
       if (tq.store == model::DenseSpec::Store::w4) w.qkvz4 = w4(tq, w.qkvz);
-      else w.qkvz = kernels::streamed(tq.dense());  // read once a step: 1-8-row loads past L2 (kernels::DenseL2)
+      else w.qkvz = streamed_for(tq.dense(), igpu);  // read once a step: 1-8-row loads past L2 (kernels::DenseL2)
       if (to.store == model::DenseSpec::Store::w4) w.out4 = w4(to, w.out);
-      else w.out = kernels::streamed(to.dense());
+      else w.out = streamed_for(to.dense(), igpu);
       w.a = raw("in_proj_a.weight");
       w.b = raw("in_proj_b.weight");
       w.conv = raw("conv1d.weight");

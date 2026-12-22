@@ -1452,6 +1452,12 @@ std::vector<int32_t> resolve_eos_ids(const std::string &dir, const Tokenizer &to
       add(id);
       if (source) *source = "tokenizer token names";
     }
+  if (out.empty()) {
+    if (const int32_t id = tok.token_id("</s>"); id >= 0) {
+      add(id);
+      if (source) *source = "tokenizer token names";
+    }
+  }
   if (!out.empty()) return out;
   if (source) *source = "none";
   return out;

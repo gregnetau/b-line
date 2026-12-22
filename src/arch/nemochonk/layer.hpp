@@ -74,9 +74,12 @@ struct Layer {
     return static_cast<const float *>(t.data);
   }
   using bf = sycl::ext::oneapi::bfloat16;
+  bf *pad_lo = nullptr;  // low bf16 activation plane for the padded small projections
   const bool dense_a8 = prefill_option("XEN_NEMO_DENSE_A8");
   int8_t *quantized = nullptr;
   float *scales = nullptr;
+  float *pad_out = nullptr;  // workspace for bf16 projections padded to 16 columns (ssm_alpha/beta)
+  int pad_cols = 0;          // padded width (columns) of those projections
   sycl::event gemm(int rows, const bf *a, const void *w, const float *scale, int n, int k, float *out, int split = 0);
   bf *cast_input(const float *input, int rows, int k);
   void project(const std::string &key, const bf *input, float *output, int rows);

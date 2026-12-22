@@ -78,13 +78,13 @@ with, not the engine's name for the family, so two of the four differ from the a
 
 A `model_type` no module serves is refused at load with the value it read:
 `<dir>: no architecture module serves model_type '<value>'`. [Supported
-models](../README.md#-supported-models) names the architecture of every checkpoint Xenithium is tested with, and the
+models](../README.md#models) names the architecture of every checkpoint Xenithium is tested with, and the
 table under [Getting a model](#getting-a-model) the folder name each one's preset expects.
 
 ## Getting a model
 
 This repository ships no checkpoints — each one is a third-party download with its own licence, shown on the page
-you download it from. [Supported models](../README.md#-supported-models) names the Hugging Face repository of every
+you download it from. [Supported models](../README.md#models) names the Hugging Face repository of every
 checkpoint and drafter.
 
 `scripts/download-model.sh` fetches a whole repository into your models folder:
@@ -111,7 +111,7 @@ XEN_MODEL=~/models/qwen38-w4a16
 ### The repositories, and the local names the presets use
 
 The local names below are the ones the shipped presets in `models/presets/` and the [Supported
-models](../README.md#-supported-models) table use, so a download under that name drops straight into a preset.
+models](../README.md#models) table use, so a download under that name drops straight into a preset.
 
 | Local name | Arch | Hugging Face repository |
 | --- | --- | --- |

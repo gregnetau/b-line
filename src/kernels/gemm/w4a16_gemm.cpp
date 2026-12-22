@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -29,8 +31,9 @@ int g_rows8 = 1;  // w4a16_rows8_mode
 // (w4_set_rotated): each row's 128 A values rotated in registers first, bf16(H128 a) as w4_rotate_rows writes it.
 template <int kRows, int ZP>
 inline void block_into(esimd::simd<float, kRows * kW4Width> &acc, const uint8_t *w, const sycl::half *sc, const uint8_t *zp, const bf16 *a, int n,
-                       int k, int ntiles, int tile, int g) SYCL_ESIMD_FUNCTION {
-  const auto raw = w4::load_block(w + (static_cast<size_t>(g) * ntiles + tile) * kW4BlockBytes);
+                       int k, int ntiles, int tile, int g, bool stream = false) SYCL_ESIMD_FUNCTION {
+  const uint8_t *bp = w + (static_cast<size_t>(g) * ntiles + tile) * kW4BlockBytes;
+  const auto raw = stream ? w4::load_block_stream(bp) : w4::load_block(bp);
   auto a_rows = [&]() SYCL_ESIMD_FUNCTION {
     esimd::simd<bf16, kRows * kW4Group> a_group;
 #pragma unroll
@@ -77,12 +80,23 @@ inline void block_into(esimd::simd<float, kRows * kW4Width> &acc, const uint8_t 
 template <int M, int KS, int ZP>
 class W4A16M4;
 
+inline bool w4_should_stream(const sycl::queue &q, const uint8_t *w_packed) {
+  static const int env_mode = [] {
+    const char *e = std::getenv("XEN_W4_STREAM");
+    if (!e || !*e) return 1;
+    return std::string(e) != "0" ? 1 : 0;
+  }();
+  if (!env_mode || w4_is_cached(w_packed)) return false;
+  return !w4_device_integrated(q.get_device());
+}
+
 template <int kRows, int KS, int ZP>
 sycl::event launch(sycl::queue &q, const bf16 *a, const uint8_t *w, const sycl::half *sc, const uint8_t *zp, float *c, int n,
                    int k) {
   const int ntiles = n / kW4Width;
   const int groups = k / kW4Group;
   constexpr int kAcc = kRows * kW4Width;
+  const bool stream = w4_should_stream(q, w);
 
   return q.submit([&](sycl::handler &h) {
     h.parallel_for<W4A16M4<kRows, KS, ZP>>(
@@ -95,7 +109,7 @@ sycl::event launch(sycl::queue &q, const bf16 *a, const uint8_t *w, const sycl::
           const int g_end = (part + 1) * groups / KS;
 
           esimd::simd<float, kAcc> acc(0.f);
-          for (int g = g_begin; g < g_end; ++g) block_into<kRows, ZP>(acc, w, sc, zp, a, n, k, ntiles, tile, g);
+          for (int g = g_begin; g < g_end; ++g) block_into<kRows, ZP>(acc, w, sc, zp, a, n, k, ntiles, tile, g, stream);
 
           float *out_tile = c + static_cast<size_t>(tile) * kW4Width;
           if constexpr (KS == 1) {
@@ -164,6 +178,7 @@ sycl::event launch_glu(sycl::queue &q, int live, const bf16 *a, const uint8_t *w
   const int n = 2 * n_half, ntiles = n / kW4Width, htiles = n_half / kW4Width;
   const int groups = k / kW4Group;
   constexpr int kAcc = kRows * kW4Width, kItems = 2 * KS;
+  const bool stream = w4_should_stream(q, w);
 
   return q.submit([&](sycl::handler &hd) {
     hd.parallel_for<W4A16Glu<kRows, KS, ZP>>(
@@ -177,7 +192,7 @@ sycl::event launch_glu(sycl::queue &q, int live, const bf16 *a, const uint8_t *w
           const int g_end = (part + 1) * groups / KS;
 
           esimd::simd<float, kAcc> acc(0.f);
-          for (int g = g_begin; g < g_end; ++g) block_into<kRows, ZP>(acc, w, sc, zp, a, n, k, ntiles, tile, g);
+          for (int g = g_begin; g < g_end; ++g) block_into<kRows, ZP>(acc, w, sc, zp, a, n, k, ntiles, tile, g, stream);
           esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(lid * kAcc * sizeof(float)), acc);
           esimd::barrier();
           for (int row = lid; row < live; row += kItems)  // live rows only (swiglu's rows)
@@ -368,6 +383,7 @@ template <int KS, int M2>
 sycl::event launch_h16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
   const int ntiles = n / kW4Width, groups = k / kW4Group;
   constexpr int kAcc8 = 8 * kW4Width;
+  const bool stream = w4_should_stream(q, w);
   return q.submit([&](sycl::handler &h) {
     h.parallel_for<W4A16H16<KS, M2>>(sycl::nd_range<1>(static_cast<size_t>(ntiles) * KS * 2, KS * 2), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
       if constexpr (KS > 1) esimd::slm_init<2 * KS * kAcc8 * sizeof(float)>();
@@ -377,12 +393,12 @@ sycl::event launch_h16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w
       float *out_tile = c + static_cast<size_t>(tile) * kW4Width;
       if (half == 0) {
         esimd::simd<float, kAcc8> acc(0.f);
-        for (int g = g_begin; g < g_end; ++g) block_into<8, 0>(acc, w, sc, nullptr, a, n, k, ntiles, tile, g);
+        for (int g = g_begin; g < g_end; ++g) block_into<8, 0>(acc, w, sc, nullptr, a, n, k, ntiles, tile, g, stream);
         store_rows<8, KS>(acc, out_tile, n, 8, part, slm0);
       } else {
         esimd::simd<float, M2 * kW4Width> acc(0.f);
         const bf16 *a1 = a + static_cast<size_t>(8) * k;
-        for (int g = g_begin; g < g_end; ++g) block_into<M2, 0>(acc, w, sc, nullptr, a1, n, k, ntiles, tile, g);
+        for (int g = g_begin; g < g_end; ++g) block_into<M2, 0>(acc, w, sc, nullptr, a1, n, k, ntiles, tile, g, stream);
         store_rows<M2, KS>(acc, out_tile + static_cast<size_t>(8) * n, n, live - 8, part, slm0);
       }
     });

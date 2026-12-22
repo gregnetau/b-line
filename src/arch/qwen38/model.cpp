@@ -1,6 +1,7 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <cstdlib>
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/qwen38/decode_profile.hpp"
 #include "xenithium/arch/qwen38/decode_tuning.hpp"
 
@@ -141,6 +142,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32, 64 or 128");
   step_cap_ = opt.step_rows_cap > 0 ? opt.step_rows_cap : k::kStepRows32;
   buf_rows_ = step_buf_rows_for(step_cap_);
+  lookup_seg_rows_max_ = (opt.copy_lookup && !opt.calib)
+                             ? ((opt.slots <= 4 && step_cap_ >= k::kGdnWideRows) ? k::kGdnWideRows : k::kGdnMaxRows)
+                             : 0;
   if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax)
     throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards (their rows run by owner)");
   const size_t NS = static_cast<size_t>(opt.slots);
@@ -226,6 +230,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   ls_.dense_s = dense_->stats().total_s;
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows_);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows_);  // before any VRAM fit
+  if (const char *gs = std::getenv("XEN_GPU_SAMPLE"); !gs || std::string(gs) != "0") {
+    gpu_sampler_ = std::make_unique<arch::TpGpuSampler>();
+    std::vector<sycl::queue *> qs;
+    for (int c = 0; c < nc_; ++c) qs.push_back(&fab_.compute(c));
+    gpu_sampler_->init(qs, std::min(buf_rows_, arch::TpGpuSampler::kMaxRows));
+  }
   hs_ = HcSet::from(*dense_, cfg_, nc_);
   ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
   ms_.shape.down_bf16 = opt.moe_down_bf16;
@@ -346,6 +356,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
     K.pw.error = static_cast<uint32_t *>(dev(64));
     K.pw.bf16 = opt.decode_wire_bf16 && nc_ > 1;  // --decode-wire bf16 (all cards alike)
+    K.pw.i8 = opt.decode_wire_i8 && !K.pw.bf16 && nc_ > 1;  // XEN_QWEN4_WIRE_I8 (72 B / 64 cols)
     K.pw.spin_backoff = fab.spin_backoff();
     K.lp = static_cast<float *>(dev(static_cast<size_t>(k::kLpMaxRows) * k::kLpRec * 4));
     // MoE
@@ -372,6 +383,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
     K.mw.error = static_cast<uint32_t *>(dev(64));
     K.mw.bf16 = nc_ > 1 && (opt.decode_moe_wire_bf16 || parse_dec_flag("XEN_MOE_WIRE_BF16", std::getenv("XEN_MOE_WIRE_BF16")));
+    K.mw.i8 = nc_ > 1 && opt.decode_moe_wire_i8 && !K.mw.bf16;  // XEN_QWEN4_WIRE_I8 (72 B / 64 cols)
     K.mw.spin_backoff = fab.spin_backoff();
     // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
     const auto gsh = gs_.shape_of(c);
@@ -383,9 +395,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       k::GdnState &st = K.gst[static_cast<size_t>(l)];
       st.slot_S = k::gdn_S_elems(gsh);
       st.slot_win = k::gdn_win_elems(gsh);
-      st.log_rows = seg_rows_max_;  // 8 with the DFlash drafter
-      st.slot_y = static_cast<size_t>(seg_rows_max_) * gs_.w[c][l].qkvz.n;  // a sequence's rows of a step (<= 4; 8 with DFlash)
-      st.slot_ab = static_cast<size_t>(seg_rows_max_) * gsh.ab_n();
+      const int gdn_log_rows = std::max(seg_rows_max_, lookup_seg_rows_max_);
+      st.log_rows = gdn_log_rows;  // 4 plain, 8 DFlash, 16 copy-lookup
+      st.slot_y = static_cast<size_t>(gdn_log_rows) * gs_.w[c][l].qkvz.n;
+      st.slot_ab = static_cast<size_t>(gdn_log_rows) * gsh.ab_n();
       st.S = static_cast<float *>(dev(NS * st.slot_S * 4));
       for (int pr = 0; pr < 2; ++pr) {
         st.win[pr] = static_cast<bf16 *>(dev(NS * st.slot_win * 2));
@@ -496,6 +509,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         // the W4A16 routed experts by 32-row block (moe_rows_gu.cpp)
         mr.blk = static_cast<int32_t *>(dev(z.blk * 4));
         mr.blk_n = static_cast<int32_t *>(dev(64));
+        mr.gu_pair = util::env_flag("XEN_MOE_GU_PAIR");  // back to the pair gate_up kernel at 512 columns (the same bits)
         mr.h = static_cast<bf16 *>(dev(z.h * 2));
         mr.y = static_cast<k::moe_bf16 *>(dev(z.y * 2));
         mr.sgu = static_cast<float *>(dev(z.sgu * 4));
@@ -532,6 +546,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         const auto z = k::gdn_rows_sizes(gsh, gs_.w[c][gs_.layers.front()].qkvz.n, R);
         auto &g = K.pf.gdn;
         g.yq = static_cast<float *>(dev(z.yq * 4));
+        g.yq16 = reinterpret_cast<bf16 *>(g.yq);  // the int8 qkvz stores bf16 here (gdn_rows reads it rounded either way)
         g.ab = static_cast<float *>(dev(z.ab * 4));
         g.cv = static_cast<float *>(dev(z.cv * 4));
         g.qn = static_cast<float *>(dev(z.qk * 4));
@@ -616,6 +631,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           }
         }
         K.pf.side.emplace(fab.card_context(c), fab.device(c), Fabric::queue_props(fab.profiling()));
+        // Zero-VRAM K.tree_S reuse for 16-row copy-lookup linear verify when DFlash trees did not allocate tree_S:
+        // K.pf.gdn.yq is prefill-only scratch (never read during decode) and holds R * qkvz.n floats (>> tree_S).
+        if (lookup_seg_rows_max_ == k::kGdnWideRows && !K.tree_S) {
+          const size_t need_tree = k::gdn_tree_S_elems(gsh, buf_rows_);
+          if (K.pf.gdn.yq && z.yq >= need_tree) K.tree_S = K.pf.gdn.yq;
+          else K.tree_S = static_cast<float *>(dev(need_tree * 4));
+        }
       }
       {
         const auto &qw0 = qs_.w[c][qs_.layers.front()];
@@ -670,6 +692,94 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     std::fprintf(stderr, "qwen38: decode wire bf16 on (GDN / QSA %s sums send half-size bf16 partials)\n", nc_ == kMaxCards ? "TP4" : "TP2");
   if (nc_ > 1 && cards_[0]->mw.bf16)
     std::fprintf(stderr, "qwen38: decode MoE wire bf16 on (MoE combine %s sums send half-size bf16 partials)\n", nc_ == kMaxCards ? "TP4" : "TP2");
+  if (nc_ > 1 && (cards_[0]->pw.i8 || cards_[0]->mw.i8))
+    std::fprintf(stderr, "qwen38: decode wire INT8-g32 (XEN_QWEN4_WIRE_I8: pw=%d mw=%d; 72 B / 64 cols)\n",
+                 cards_[0]->pw.i8 ? 1 : 0, cards_[0]->mw.i8 ? 1 : 0);
+  if (lookup_seg_rows_max_ > 0)
+    std::fprintf(stderr, "qwen38: lossless context copy lookup ON (--copy-lookup 1, lookup_seg_rows_max=%d)\n", lookup_seg_rows_max_);
+  // v1.4.5 Wave-2: Level-Zero BCS 3-stage pipelined INT8-g32 prefill AllReduce (TP2).
+  if (nc_ == 2 && opt.prefill_bcs && !opt.calib && !opt.prefill_wire_bf16 && (H % 256 == 0) && opt.prefill_chunk >= 256) {
+    const size_t row_b = static_cast<size_t>(H) + static_cast<size_t>(H / 32) * 2u;
+    const size_t max_bytes = static_cast<size_t>(opt.prefill_chunk) * row_b;
+    bcs_pf_on_ = true;
+    {
+      const char *el = std::getenv("XEN_QWEN4_BCS_LANES");
+      if (el && *el) bcs_pf_lanes_ = std::clamp(std::atoi(el), 1, Card::Pf::kBcsMaxLanes);
+    }
+    for (int c = 0; c < 2 && bcs_pf_on_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      auto &q = fab.compute(static_cast<size_t>(c));
+      K.pf.bcs_send[0] = static_cast<uint8_t *>(fab.alloc(static_cast<size_t>(c), max_bytes));
+      K.pf.bcs_send[1] = static_cast<uint8_t *>(fab.alloc(static_cast<size_t>(c), max_bytes));
+      K.pf.bcs_recv[0] = static_cast<uint8_t *>(fab.alloc_stage(static_cast<size_t>(c), max_bytes));
+      K.pf.bcs_recv[1] = static_cast<uint8_t *>(fab.alloc_stage(static_cast<size_t>(c), max_bytes));
+      K.pf.bcs_flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 4096u));
+      K.pf.bcs_tab = static_cast<uint32_t *>(fab.alloc(static_cast<size_t>(c), 4096u * 4u * 4u));
+      K.mem.push_back(K.pf.bcs_send[0]);
+      K.mem.push_back(K.pf.bcs_send[1]);
+      K.mem.push_back(K.pf.bcs_recv[0]);
+      K.mem.push_back(K.pf.bcs_recv[1]);
+      K.mem.push_back(K.pf.bcs_flags);
+      K.mem.push_back(K.pf.bcs_tab);
+      q.memset(K.pf.bcs_flags, 0, 4096u);
+      {
+        std::vector<uint32_t> tab_h(4096u * 4u);
+        for (uint32_t v = 0; v < 4096u; ++v)
+          for (uint32_t j = 0; j < 4u; ++j) tab_h[v * 4u + j] = v;
+        q.memcpy(K.pf.bcs_tab, tab_h.data(), tab_h.size() * 4u).wait();
+      }
+      ze_device_handle_t zdev = fab.ze_device(static_cast<size_t>(c));
+      ze_command_queue_desc_t qd{};
+      qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+      qd.ordinal = fab.copy(static_cast<size_t>(c)).ordinal();
+      qd.index = 0;
+      qd.flags = 0;
+      qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+      qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+      if (zeCommandListCreateImmediate(fab.ze_context(), zdev, &qd, &K.pf.bcs_list) == ZE_RESULT_SUCCESS) {
+        ze_event_pool_desc_t epd{};
+        epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+        epd.flags = 0;
+        epd.count = 4u * Card::Pf::kBcsMaxLanes;
+        if (zeEventPoolCreate(fab.ze_context(), &epd, 1, &zdev, &K.pf.bcs_epool) == ZE_RESULT_SUCCESS) {
+          bool ev_ok = true;
+          for (int pr = 0; pr < 2 && ev_ok; ++pr) {
+            for (int t = 0; t < Card::Pf::kBcsMaxLanes && ev_ok; ++t) {
+              ze_event_desc_t ed{};
+              ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+              ed.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
+              ed.wait = ZE_EVENT_SCOPE_FLAG_DEVICE;
+              ed.index = static_cast<uint32_t>((pr * Card::Pf::kBcsMaxLanes + t) * 2);
+              if (zeEventCreate(K.pf.bcs_epool, &ed, &K.pf.bcs_mid_ev[pr][t]) != ZE_RESULT_SUCCESS) ev_ok = false;
+              ed.index = static_cast<uint32_t>((pr * Card::Pf::kBcsMaxLanes + t) * 2 + 1);
+              if (ev_ok && zeEventCreate(K.pf.bcs_epool, &ed, &K.pf.bcs_done_ev[pr][t]) != ZE_RESULT_SUCCESS) ev_ok = false;
+            }
+          }
+          if (ev_ok) {
+            K.pf.bcs_ready = true;
+          } else {
+            for (int pr = 0; pr < 2; ++pr)
+              for (int t = 0; t < Card::Pf::kBcsMaxLanes; ++t) {
+                if (K.pf.bcs_mid_ev[pr][t]) { zeEventDestroy(K.pf.bcs_mid_ev[pr][t]); K.pf.bcs_mid_ev[pr][t] = nullptr; }
+                if (K.pf.bcs_done_ev[pr][t]) { zeEventDestroy(K.pf.bcs_done_ev[pr][t]); K.pf.bcs_done_ev[pr][t] = nullptr; }
+              }
+            zeEventPoolDestroy(K.pf.bcs_epool); K.pf.bcs_epool = nullptr;
+            zeCommandListDestroy(K.pf.bcs_list); K.pf.bcs_list = nullptr;
+            bcs_pf_on_ = false;
+          }
+        } else {
+          zeCommandListDestroy(K.pf.bcs_list); K.pf.bcs_list = nullptr;
+          bcs_pf_on_ = false;
+        }
+      } else {
+        K.pf.bcs_list = nullptr;
+        bcs_pf_on_ = false;
+      }
+    }
+    if (bcs_pf_on_)
+      std::fprintf(stderr, "qwen38: prefill BCS 3-stage INT8-g32 AllReduce ON (XEN_QWEN4_BCS_PREFILL=1, lanes=%d, %.1f MiB/card)\n",
+                   bcs_pf_lanes_, (4.0 * static_cast<double>(max_bytes)) / (1024.0 * 1024.0));
+  }
   for (int c = 0; c < nc_ && nc_ == 2; ++c) {  // the two-card wires (TP2)
     Card &K = *cards_[static_cast<size_t>(c)];
     K.pw.peer_inbox = cards_[static_cast<size_t>(1 - c)]->pw.inbox;
@@ -1275,7 +1385,19 @@ Model::~Model() {
   for (size_t c = 0; c < cards_.size(); ++c) {
     fab_.compute(c).wait();
     if (cards_[c]->pf.side) cards_[c]->pf.side->wait();
+    if (cards_[c]->pf.bcs_list) zeCommandListHostSynchronize(cards_[c]->pf.bcs_list, UINT64_MAX);
     fab_.copy(c).wait();
+  }
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    auto &pf = cards_[c]->pf;
+    for (int pr = 0; pr < 2; ++pr)
+      for (int t = 0; t < Card::Pf::kBcsMaxLanes; ++t) {
+        if (pf.bcs_mid_ev[pr][t]) { zeEventDestroy(pf.bcs_mid_ev[pr][t]); pf.bcs_mid_ev[pr][t] = nullptr; }
+        if (pf.bcs_done_ev[pr][t]) { zeEventDestroy(pf.bcs_done_ev[pr][t]); pf.bcs_done_ev[pr][t] = nullptr; }
+      }
+    if (pf.bcs_epool) { zeEventPoolDestroy(pf.bcs_epool); pf.bcs_epool = nullptr; }
+    if (pf.bcs_list) { zeCommandListDestroy(pf.bcs_list); pf.bcs_list = nullptr; }
+    pf.bcs_ready = false;
   }
   spill_close();  // the background spill writer drains and stops before any pinned buffer goes
   if (xpl_) {
@@ -1945,8 +2067,9 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   for (const auto &g : segs) rows += g.rows;
   const int rest = k_wide == ns ? sr : segs[static_cast<size_t>(k_wide)].rows;
   const int code = k_wide == ns ? sr : k::seg_het2(sr, k_wide, ns, rest);
-  if (sr < 1 || sr > seg_rows_max_ || rows > step_cap_ || rest < 1)
-    throw std::invalid_argument("qwen38 model: 1.." + std::to_string(seg_rows_max_) + " rows per segment, 1.." + std::to_string(step_cap_) + " in all");
+  const int max_sr = (ns == 1 && !segs[0].parent && lookup_seg_rows_max_ > seg_rows_max_) ? lookup_seg_rows_max_ : seg_rows_max_;
+  if (sr < 1 || sr > max_sr || rows > step_cap_ || rest < 1)
+    throw std::invalid_argument("qwen38 model: 1.." + std::to_string(max_sr) + " rows per segment, 1.." + std::to_string(step_cap_) + " in all");
   for (int i = 0; i < ns; ++i) {
     const auto &g = segs[static_cast<size_t>(i)];
     if (g.rows != (i < k_wide ? sr : rest))
@@ -2068,8 +2191,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // sequence too: tree_step_seqs) and keeps the chain kernels: the GDN tree core stages 8 rows a segment and costs more
   // than the 4-row chain core. A segment that replays a path accepted while the step drafted trees still keys the GDN
   // tree core (replay).
-  const bool tree_kind = drafts_trees() && sr >= 2 && dflash_->drafts_trees_at(tree_step_seqs(ns));
-  const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, any_tree || tree_kind, replay || tree_kind);
+  const bool tree_kind = drafts_trees() && sr >= 2 && sr <= k::kGdnMaxRows && dflash_->drafts_trees_at(tree_step_seqs(ns));
+  const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, any_tree || tree_kind, replay || tree_kind, amax > k::kGdnMaxRows);
   // Host-staged transport default: read & publish PLE rows BEFORE submitting the step so ple_wait_rows succeeds on its
   // first uncached load with zero GPU PCIe spin-polling. With XEN_HOST_PLE_OVERLAP=1 (or in peer mode), overlap the
   // read after step submit while GPUs run embed + layer 0 (ple_wait_rows polls host RAM with XEN_SPIN_BACKOFF).
@@ -2418,7 +2541,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
   const int L = cfg_.layers, per = ms_.shape.per_card();
   const int seg_rows = seg_key_code(seg_key);  // the key's rows per segment (or seg_het)
   // and its GDN accept bound; 1 with p1
-  const int accept_max = seg_key_wide(seg_key) ? k::kGdnMaxRows : seg_key_p1(seg_key) ? 1 : k::kGdnRows;
+  const int accept_max = seg_key_wide16(seg_key) ? k::kGdnWideRows : seg_key_wide(seg_key) ? k::kGdnMaxRows : seg_key_p1(seg_key) ? 1 : k::kGdnRows;
   // a step of 1-row segments is final (commit takes 1..rows: 1), so the GDN
   // core commits S and the window after its row and the sequence's next step replays nothing (commit_batch: accept 0)
   const bool gdn_commit = seg_rows == 1;
@@ -2908,10 +3031,11 @@ bool Model::verify_replays(std::span<const int> seg_slots, std::span<const int> 
   const int rest = k_wide == ns ? sr : rows[static_cast<size_t>(k_wide)];
   for (int i = k_wide; i < ns; ++i)
     if (rows[static_cast<size_t>(i)] != rest) return false;
-  if (sr < 1 || sr > seg_rows_max_ || total > step_cap_ || rest < 1 || rest > sr) return false;
+  const int max_sr = (ns == 1 && lookup_seg_rows_max_ > seg_rows_max_) ? lookup_seg_rows_max_ : seg_rows_max_;
+  if (sr < 1 || sr > max_sr || total > step_cap_ || rest < 1 || rest > sr) return false;
   const int code = k_wide == ns ? sr : k::seg_het2(sr, k_wide, ns, rest);
-  const bool tree_kind = drafts_trees() && sr >= 2 && dflash_->drafts_trees_at(tree_step_seqs(ns));
-  const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, tree_kind, replay || tree_kind);
+  const bool tree_kind = drafts_trees() && sr >= 2 && sr <= k::kGdnMaxRows && dflash_->drafts_trees_at(tree_step_seqs(ns));
+  const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, tree_kind, replay || tree_kind, amax > k::kGdnMaxRows);
   return graphs_->map.count(std::make_tuple(total, sk, step_parity_, pair_parity_, moe_parity_, bound_bucket(need))) > 0;
 }
 
@@ -3076,6 +3200,20 @@ void Model::logits(int rows, std::vector<float> &out) {
 int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
   if (rows < 1 || rows > buf_rows_) throw std::invalid_argument("model logits_cands: rows 1.." + std::to_string(buf_rows_));
   return cands_->run(per_card([&](int c) -> const float * { return head_->card(c).logits; }), rows, T, ids, vals);
+}
+
+bool Model::sample_gpu(int rows, const core::StepModel::GpuSampleReq *reqs, int32_t *out) {
+  if (!gpu_sampler_ || rows < 1 || rows > buf_rows_) return false;
+  drop_fetched();
+  auto ptrs = per_card([&](int c) -> const float * { return head_->card(c).logits; });
+  return gpu_sampler_->sample(ptrs, head_->vocab_per_card(), rows, reqs, nullptr, nullptr, out, /*round_bf16=*/true);
+}
+
+bool Model::prefill_sample_gpu(int row_idx, const core::StepModel::GpuSampleReq &req, int32_t &out) {
+  if (!gpu_sampler_ || row_idx < 0 || row_idx >= buf_rows_) return false;
+  drop_fetched();
+  auto ptrs = per_card([&](int c) -> const float * { return head_->card(c).logits; });
+  return gpu_sampler_->sample_at(ptrs, row_idx, head_->vocab_per_card(), 1, &req, &out, /*round_bf16=*/true);
 }
 
 void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector<float> &rec, std::vector<float> &xt) {

@@ -105,22 +105,21 @@ for p in md_files:
 
 check("all %d internal links across %d markdown files resolve" % (link_count, len(md_files)), not broken, "\n".join(broken))
 
-# 2. README top structure: credit, 3-step Quick Start on first screen, no duplicate logo, no split table.
+# 2. README structure: credit, Quick Start, connect.md links, single B-Line logo block, no split table.
 readme = read("README.md")
 readme_lines = readme.splitlines()
-top15 = "\n".join(readme_lines[:15])
-top45 = "\n".join(readme_lines[:45])
-check("README top credits Niluthon's Xenithium as unofficial modified fork",
-      "Niluthon" in top15 and "Xenithium" in top15 and "Unofficial modified fork" in top15)
-qs_lines = [i + 1 for i, l in enumerate(readme_lines) if l.strip() == "## 🚀 Quick Start"]
-check("README Quick Start appears once and on the first screen (line <= 20)",
-      len(qs_lines) == 1 and qs_lines[0] <= 20, qs_lines)
-check("README first screen has a 3-step Quick Start (### 1. / ### 2. / ### 3.)",
-      "### 1." in top45 and "### 2." in top45 and "### 3." in top45)
-check("README links to docs/connect.md from Quick Start and Documentation Index",
-      readme.count("docs/connect.md") >= 2 and "docs/connect.md" in top45)
-check("README has exactly one Xenithium logo block (no duplicate)",
-      readme.count('src="media/logo.svg"') == 1, readme.count('src="media/logo.svg"'))
+check("README credits Niluthon's Xenithium as modified fork and links NOTICE",
+      "Niluthon" in readme and "Xenithium" in readme and "modified fork" in readme and "NOTICE" in readme)
+qs_lines = [i + 1 for i, l in enumerate(readme_lines) if l.strip() == "## Quick Start"]
+check("README Quick Start heading appears exactly once",
+      len(qs_lines) == 1, qs_lines)
+qs_sec = readme.split("## Quick Start", 1)[1].split("\n---", 1)[0] if "## Quick Start" in readme else ""
+check("README Quick Start includes Option 1 installer and Option 2 source build",
+      "Option 1" in qs_sec and "Option 2" in qs_sec and "scripts/install.sh" in qs_sec)
+check("README links to docs/connect.md from Quick Start and Documentation table",
+      readme.count("docs/connect.md") >= 2 and "docs/connect.md" in qs_sec)
+check("README has exactly one B-Line logo block (no duplicate)",
+      readme.count('src="media/bline-logo-light.svg"') == 1, readme.count('src="media/bline-logo-light.svg"'))
 check("README has no consecutive duplicate --- horizontal rules",
       re.search(r"(?m)^---\s*\n\s*---\s*$", readme) is None)
 
@@ -150,11 +149,10 @@ for blk in table_blocks:
         bad_tables.append("line %d: %s" % blk[0])
 check("README has no split/orphan pipe-table rows (%d tables checked)" % len(table_blocks),
       not bad_tables, "\n".join(bad_tables))
-check("README Qwen4 summary table keeps all 4 rows intact",
-      "| 1 user, decode | 439-443 tok/s | 334 tok/s |\n"
-      "| 16 users at once, total | 1,122 tok/s | 773 tok/s |\n"
-      "| longest prompt tested | 1M tokens | 192K tokens |\n"
-      "| 1 user, drafter off / on (one card, 18 runs, same text) | | 141 / 322 tok/s (median) |" in readme)
+check("README Qwen4 summary table keeps key verified rows intact",
+      "| 1 user decode | **439–443 tok/s** | **322–334 tok/s** *(141 drafter off)* |" in readme
+      and "| 16 users concurrent total | **1,122 tok/s** | **773 tok/s** |" in readme
+      and "| Longest prompt tested | **1M tokens** | **192K tokens** |" in readme)
 
 # 3. Connect your tools doc + /ui Setup tab text.
 connect = read("docs/connect.md")
@@ -193,11 +191,11 @@ trouble_doc = read("docs/troubleshooting.md")
 
 check("docs/b70-cookbook.md fixes #run-with-docker-compose and stale host-test warning",
       "#run-with-docker-compose" not in cookbook
-      and "../README.md#-deployment--execution" in cookbook
+      and "../README.md#quick-start" in cookbook
       and "fails 4 checks" not in cookbook)
 check("docs/models.md fixes all ../README.md#supported-models links",
       "../README.md#supported-models" not in models_doc
-      and models_doc.count("../README.md#-supported-models") == 3)
+      and models_doc.count("../README.md#models") == 3)
 check("docs/trained-k8v4-qsa.md fixes missing benchmark/README.md link",
       "benchmark/README.md" not in qsa_doc
       and "bench-guide.md" in qsa_doc

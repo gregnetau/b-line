@@ -115,7 +115,8 @@ struct Options {
   int mtp_depth = 3;  // qwen38
   int drafter = 1;  // qwen35: the checkpoint's own MTP layer
   int draft_vocab = 98304;
-  std::string drafter_model;  // qwen35: a DFlash 2 checkpoint
+  std::string drafter_model;  // a DFlash 2 / DBlaze-2 checkpoint (--drafter-model / --drafter-path)
+  int drafter_depth = 0;      // optional explicit block-drafter chain depth (0 = auto/checkpoint max, 1..15)
   int drafter_defer = 64;
   double drafter_cut = 0.02;
   int drafter_tree = 7;  // DDTree: qwen35's DFlash 2 tree nodes per pass, one greedy stream (0 = the chain)
@@ -154,6 +155,10 @@ struct Options {
   std::string draft_depths;
   int drafter_wide = 7;
   int drafter_tree_wide = 15;
+  bool drafter_cut_explicit = false;
+  bool draft_vocab_explicit = false;
+  bool drafter_tree_explicit = false;
+  bool drafter_tree_wide_explicit = false;
   // With a block drafter: the block drafter drafts steps of fewer sequences than this, the checkpoint's MTP layer
   // steps from this many on (the default 9: the block drafter for 1-8 sequences)
   int drafter_mtp_from = 9;

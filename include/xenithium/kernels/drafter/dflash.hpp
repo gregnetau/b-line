@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/head/head.hpp"  // DraftNoiseRec
@@ -145,12 +146,18 @@ void df_select_ref(int seg_rows, const uint64_t *keys, const float *hp, int rank
 // best-first order is unchanged; 1 = no scaling; DFlashOptions::tree_temp).
 inline constexpr int kDfTreeInts = 1 + 2 * kTreeRows;
 inline constexpr int kDfWideTreeInts = 1 + 2 * kWideTreeRows;  // wide tree (budget 16..31)
+// DICE coupled tree noise for df_tree (mirrors DsTreeNoise in dspine.hpp): when rec is non-null and
+// 0 < rec[s].inv_t <= inv_t_max, scores use raw * inv_t + gumbel(key, pos + depth, token).
+struct DfTreeNoise {
+  const DraftNoiseRec *rec = nullptr;
+  float inv_t_max = std::numeric_limits<float>::infinity();
+};
 sycl::event df_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *hp, int rank, const df_bf16 *pred_cb, const df_bf16 *succ_cb,
                     const int32_t *anchors, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f,
-                    const int32_t *sub_map = nullptr, int sub_map_n = 0);
+                    const int32_t *sub_map = nullptr, int sub_map_n = 0, DfTreeNoise tree_noise = {});
 void df_tree_ref(int seg_rows, const uint64_t *keys, const float *hp, int rank, const uint16_t *pred_cb, const uint16_t *succ_cb, int32_t anchor, int sub_k,
                  int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f,
-                 const int32_t *sub_map = nullptr, int sub_map_n = 0);
+                 const int32_t *sub_map = nullptr, int sub_map_n = 0, DfTreeNoise tree_noise = {});
 
 // The deferred context. segs segments of seg_rows feature rows each (row i x seg_rows + r
 // of src, stride cols bf16) to dst rows dst_row[i] + r (stride cols): one launch for a step's context rows.

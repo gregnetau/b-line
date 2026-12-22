@@ -403,6 +403,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--drafter", "0|1", i32(o.drafter)},
       {"--draft-vocab", "K", i32(o.draft_vocab)},
       {"--drafter-model", "DIR", str(o.drafter_model)},
+      {"--drafter-path", "DIR", str(o.drafter_model)},
+      {"--drafter-depth", "N", i32(o.drafter_depth)},
       {"--drafter-defer", "N", i32(o.drafter_defer)},
       {"--drafter-cut", "P", f64(o.drafter_cut)},
       {"--drafter-tree", "N", i32(o.drafter_tree)},
@@ -574,6 +576,7 @@ int validate(const serve::Options &o) {
       o.drafter_mtp_from < 0 || o.drafter_mtp_from > 64 || o.drafter_tree < 0 || o.drafter_tree > 7 ||
       o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 31)
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..31 nodes");
+  if (o.drafter_depth < 0 || o.drafter_depth > 15) return bad("--drafter-depth takes 0..15");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
   if (o.q38_drafter_int4 != 0 && o.q38_drafter_int4 != 1) return bad("--q38-drafter-int4 takes 0 or 1");
   if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
@@ -784,12 +787,17 @@ int parse(int argc, char **argv, serve::Options &o) {
     }
     // q38-q4 (B1): allow direct xenithium-server launches (e.g. knobs.env) to pass these knobs via env when the CLI
     // flag is omitted; an explicit CLI flag always wins. Raw getenv so explicit "0" overrides non-zero defaults.
+    o.drafter_cut_explicit = given("--drafter-cut");
+    o.draft_vocab_explicit = given("--draft-vocab");
+    o.drafter_tree_explicit = given("--drafter-tree");
+    o.drafter_tree_wide_explicit = given("--drafter-tree-wide");
     if (!given("--drafter-cut"))
       if (const char *v = std::getenv("XEN_DRAFTER_CUT"); v && v[0] != '\0') {
         char *end = nullptr;
         errno = 0;
         const double x = std::strtod(v, &end);
         o.drafter_cut = (errno == 0 && end != v && *end == '\0' && std::isfinite(x)) ? x : -1.0;
+        o.drafter_cut_explicit = true;
       }
     if (!given("--sample-threads"))
       if (const char *v = std::getenv("XEN_SAMPLE_THREADS"); v && v[0] != '\0') {

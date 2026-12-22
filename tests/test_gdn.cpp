@@ -730,6 +730,19 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
     expect(ya.scaled <= 1.0 / 64 && oa.scaled <= 1.0 / 64 && s_err <= 1e-4 * s_max && s_max > 0, what);
     std::snprintf(what, sizeof what, "%s gdn_rows %d rows: run-to-run bit-identical (out, next step, S)", tag, M);
     expect(b2.out == b.out && b2.out_after == b.out_after && b2.S == b.S, what);
+    {  // The qkvz projection stored as bf16 (GdnRowsScratch:yq16, aliasing yq as qwen38 does) == the fp32 store, bit for bit:
+       // the row core (pos -1) and, with a whole chunk, the chunked scan with its folded norm (pos 3, as below).
+      for (const int pos : {-1, 3}) {
+        if (pos >= 0 && M + 3 < k::kGdnChunk) continue;
+        k::GdnRowsScratch y16 = rs[0];
+        y16.yq16 = reinterpret_cast<bf16 *>(y16.yq);
+        const RowsRun r32 = run_path(f, d, 1, M, false, rs, rw, xd, xap, xnp, nullptr, 0, nullptr, pos);
+        const RowsRun r16 = run_path(f, d, 1, M, false, &y16, rw, xd, xap, xnp, nullptr, 0, nullptr, pos);
+        std::snprintf(what, sizeof what, "%s gdn_rows %d rows%s: qkvz stored as bf16 (yq16) == fp32, bit for bit (out, next step, S)", tag, M,
+                      pos < 0 ? "" : ", chunked scan");
+        expect(!r32.out.empty() && r16.out == r32.out && r16.out_after == r32.out_after && r16.S == r32.S, what);
+      }
+    }
     {  // The projections' input made outside gdn_rows, as four cards' row owners make it (W8A8 per row): x quantised by
        // pf_a8_quantize (PfA8::ready) and the a | b dots by gdn_rows_ab into one card's columns of a four-card row (row
        // stride 4 ab_n, at ab_n): out, the next step and S == gdn_rows quantising and dotting x itself, bit for bit.

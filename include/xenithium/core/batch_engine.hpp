@@ -253,6 +253,27 @@ class StepModel {
   virtual void step(const std::vector<int> &slots, const int32_t *tokens) = 0;
   virtual void picks(int rows, int32_t *out) = 0;                 // greedy picks of the last step
   virtual void logits(int rows, std::vector<float> &out) = 0;     // [rows][vocab]
+  // Direct on-device GPU sampling (eliminates full-vocab D2H logits copy + CPU softmax for
+  // temperature / top_k / top_p / min_p / greedy). Returns true if all rows were sampled on GPU;
+  // false falls back cleanly to CPU logits() without changing any state.
+  struct GpuSampleReq {
+    float temperature = 1.0f;
+    float top_p = 1.0f;
+    int top_k = 0;        // 0 = disabled (full-vocab top_p / min_p / temperature)
+    float min_p = 0.0f;
+    uint64_t rng_key = 0;
+    uint64_t rng_pos = 0;
+    bool coupled = false; // true => Gumbel-max (matches Sampler::walk when coupled()), false => inverse-CDF
+  };
+  virtual bool device_sample() const { return false; }
+  virtual bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) {
+    (void)rows, (void)reqs, (void)out;
+    return false;
+  }
+  virtual bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) {
+    (void)req, (void)out;
+    return false;
+  }
   // The rows' sampling candidates instead of logits(): ids / vals [rows][n] (n returned),
   // each row's k best (value descending, lower id first, values rounded as logits()) for every k <= T. cand_tiles() = the
   // largest T the model serves (0 = none: logits() only). The engine uses it when every host request of the step reads

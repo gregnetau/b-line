@@ -852,7 +852,7 @@ void dflash_gptq_plan() {
     for (size_t i = 0; i < tensors.size(); ++i) {
       const auto &name = tensors[i].first;
       const auto &dt = tensors[i].second;
-      const int bytes = dt == "I32" ? 4 : 2;
+      const int bytes = dt == "I32" ? 4 : (dt == "U8" ? 1 : 2);
       if (i) hdr += ",";
       hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[1],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
       data.append(bytes, '\0');
@@ -939,6 +939,39 @@ void dflash_gptq_plan() {
     expect(fc && fc->name == "fc.weight" && fc->store == m::DenseSpec::Store::i8 && fc->key.empty() && o && o->name == "layers.0.self_attn.o_proj.weight" &&
                o->store == m::DenseSpec::Store::w4r && q && q->store == m::DenseSpec::Store::w4r && gu && gu->append == std::vector<std::string>{"layers.0.mlp.up_proj.weight"},
            "dflash plan: an all-bf16 drafter still uses .weight (fc int8, q / o / gate|up / down w4r) at dense_bytes 4");
+  }
+  {
+    // Complete 1-layer shard where every linear projection uses fractional_q4 (.weight_packed/.weight_scale)
+    // instead of .weight, so the test is independent of module iteration order.
+    std::vector<std::pair<std::string, std::string>> fq4;
+    for (const auto &[tname, dtype] : names(false)) {
+      const bool is_norm = tname.find("norm.weight") != std::string::npos ||
+                           tname.find("base_kernel") != std::string::npos;
+      if (!is_norm && tname.size() > 7 && tname.compare(tname.size() - 7, 7, ".weight") == 0) {
+        const std::string base = tname.substr(0, tname.size() - 7);
+        fq4.push_back({base + ".weight_packed", "U8"});
+        fq4.push_back({base + ".weight_scale", "BF16"});
+      } else {
+        fq4.push_back({tname, dtype});
+      }
+    }
+    const auto ck = shard(fq4);
+    std::string msg;
+    try {
+      (void)xenithium::arch::dflash_dense_plan(ck, 1, 4);
+    } catch (const std::exception &e) {
+      msg = e.what();
+    }
+    expect(msg.find("pre-quantized") != std::string::npos && msg.find("--drafter-int4 1") != std::string::npos,
+           "dflash plan: fractional_q4 (.weight_packed) rejects with actionable --drafter-int4 1 guidance");
+
+    // Hybrid shard containing BF16 .weight alongside stray .weight_packed must still load cleanly via .weight.
+    auto mixed = names(false);
+    mixed.push_back({"fc.weight_packed", "U8"});
+    const auto ck_mixed = shard(mixed);
+    const auto pm = xenithium::arch::dflash_dense_plan(ck_mixed, 1, 4);
+    expect(by_key(pm, "fc.weight") != nullptr && by_key(pm, "fc.weight")->name == "fc.weight",
+           "dflash plan: hybrid shard with both .weight and .weight_packed still loads BF16 .weight");
   }
   fs::remove_all(dir);
 

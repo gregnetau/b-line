@@ -9,14 +9,14 @@
 #                  seen by the scripts you start from it
 #   ZE_LOADER_DIR  a Level Zero loader build (build-ze-loader.sh)   (default $HOME/ze-loader-1.34.0 if it exists,
 #                                                                     else the system loader)
-#   ONEAPI_LIB     oneAPI 2026.2 runtime libraries (SYCL, oneDNN)    (default: the first of these that holds
+#   ONEAPI_LIB     oneAPI 2026.2+ runtime libraries (SYCL, oneDNN)   (default: the first of these that holds
 #                                                                     libsycl.so*: $XEN_ONEAPI/lib,
-#                                                                     /opt/intel/oneapi/2026.2/lib,
-#                                                                     $ONEAPI_ROOT/2026.2/lib, the component layout
+#                                                                     newest >= 2026.2 umbrella dir under $ONEAPI_ROOT
+#                                                                     or /opt/intel/oneapi, the component layout
 #                                                                     ($ONEAPI_ROOT or /opt/intel/oneapi)/
-#                                                                     compiler/2026.2*/lib and compiler/latest/lib,
+#                                                                     compiler/<ver >= 2026.2>/lib and compiler/latest/lib,
 #                                                                     then the lib dir beside the icpx on PATH)
-#                  oneDNN's libdnnl.so* is added from $XEN_DNNL_ROOT/lib (when set), else dnnl/2026.2*/lib or
+#                  oneDNN's libdnnl.so* is added from $XEN_DNNL_ROOT/lib (when set), else dnnl/<ver >= 2026.1>/lib or
 #                  dnnl/latest/lib, when it is not in that dir. An ONEAPI_LIB you set (a dir or a colon list) is used
 #                  as given; it must hold libsycl.so*
 # Plain sh (no bash arrays or compgen): it is also sourced from zsh or dash.
@@ -46,30 +46,39 @@ _xen_first() {
   done
   return 1
 }
-# _xen_vers DIR: DIR/<2026.2*>/lib, newest version first, then DIR/latest/lib, one per line
+# _xen_vers DIR [MIN_MINOR]: DIR/<ver >= 2026.MIN_MINOR>/lib, newest version first, then DIR/latest/lib, one per line
 _xen_vers() {
-  { command ls -1 "$1" 2>/dev/null | command grep '^2026\.2' || true; } | command sort -rV | while IFS= read -r _xen_v; do printf '%s/%s/lib\n' "$1" "$_xen_v"; done
+  { command ls -1 "$1" 2>/dev/null \
+      | command grep -E '^[0-9]{4}\.[0-9]+' \
+      | command awk -F. -v m="${2:-2}" '($1+0 > 2026) || ($1+0 == 2026 && ($2+0) >= m)' \
+      || true; } | command sort -rV | while IFS= read -r _xen_v; do printf '%s/%s/lib\n' "$1" "$_xen_v"; done
   printf '%s/latest/lib\n' "$1"
+}
+# _xen_umbrella DIR: DIR/<ver >= 2026.2>/lib, newest version first (without latest)
+_xen_umbrella() {
+  { command ls -1 "$1" 2>/dev/null \
+      | command grep -E '^[0-9]{4}\.[0-9]+' \
+      | command awk -F. '($1+0 > 2026) || ($1+0 == 2026 && ($2+0) >= 2)' \
+      || true; } | command sort -rV | while IFS= read -r _xen_v; do printf '%s/%s/lib\n' "$1" "$_xen_v"; done
 }
 _xen_done() {  # leave nothing of ours behind in the sourcing shell, also on an error
   unset _n _xen_l _xen_h _xen_e _xen_v _xen_found _xen_root _xen_icpx _xen_dnnl_lib
-  unset -f _xen_has _xen_first _xen_vers _xen_done
+  unset -f _xen_has _xen_first _xen_vers _xen_umbrella _xen_done
 }
 _xen_root=${ONEAPI_ROOT:-/opt/intel/oneapi}
 _xen_icpx=$(command -v icpx 2>/dev/null || true)
 if [ -n "$_xen_icpx" ]; then _xen_icpx=$(dirname "$(dirname "$(readlink -f "$_xen_icpx")")")/lib; fi
 if [ -n "${ONEAPI_LIB:-}" ]; then
   # set by you: used as given (one dir or a colon-separated list), but it must hold libsycl
-  _xen_has "$ONEAPI_LIB" 'libsycl\.so' || { echo "env-neo.sh: ONEAPI_LIB=$ONEAPI_LIB has no libsycl.so* (set ONEAPI_LIB to the oneAPI 2026.2 compiler lib dir)" >&2; _xen_done; return 1 2>/dev/null || exit 1; }
+  _xen_has "$ONEAPI_LIB" 'libsycl\.so' || { echo "env-neo.sh: ONEAPI_LIB=$ONEAPI_LIB has no libsycl.so* (set ONEAPI_LIB to the oneAPI 2026.2+ compiler lib dir)" >&2; _xen_done; return 1 2>/dev/null || exit 1; }
 else
   _xen_first 'libsycl\.so' <<EOF || {
 ${XEN_ONEAPI:+$XEN_ONEAPI/lib}
-/opt/intel/oneapi/2026.2/lib
-$_xen_root/2026.2/lib
-$(_xen_vers "$_xen_root/compiler")
+$(_xen_umbrella "$_xen_root")
+$(_xen_vers "$_xen_root/compiler" 2)
 $_xen_icpx
 EOF
-    echo "env-neo.sh: no oneAPI 2026.2 runtime found (no libsycl.so* under \$XEN_ONEAPI/lib, /opt/intel/oneapi/2026.2/lib, $_xen_root/2026.2/lib, $_xen_root/compiler/2026.2*/lib, compiler/latest/lib, or beside icpx). Set ONEAPI_LIB to the directory that holds libsycl.so" >&2
+    echo "env-neo.sh: no oneAPI 2026.2+ runtime found (no libsycl.so* under \$XEN_ONEAPI/lib, $_xen_root/<ver >= 2026.2>/lib, $_xen_root/compiler/<ver >= 2026.2>/lib, compiler/latest/lib, or beside icpx). Set ONEAPI_LIB to the directory that holds libsycl.so" >&2
     _xen_done; return 1 2>/dev/null || exit 1; }
   ONEAPI_LIB=$_xen_found
 fi
@@ -78,7 +87,7 @@ _xen_dnnl_lib=
 if ! _xen_has "$ONEAPI_LIB" 'libdnnl\.so'; then
   _xen_first 'libdnnl\.so' <<EOF || true
 ${XEN_DNNL_ROOT:+$XEN_DNNL_ROOT/lib}
-$(_xen_vers "$_xen_root/dnnl")
+$(_xen_vers "$_xen_root/dnnl" 1)
 EOF
   _xen_dnnl_lib=$_xen_found
 fi

@@ -29,7 +29,7 @@ class HeadCands {
   static int max_tiles();
   // logits[c]: card c's device rows [rows][vpc] (stride vpc). Submits on each card's compute queue (after the step that
   // wrote them), waits, and fills ids / vals [rows][n] with n = cards x P x T x 16 per row (global ids, bf16-rounded values;
-  // card 0's tiles first, ascending; P = kernels::head_select_parts(vpc): 1 under TP2, 2 for TP1's whole vocabulary). Returns n.
+  // card 0's tiles first, ascending; P = kernels::head_select_parts(vpc): 1 for TP1's whole vocabulary and under TP2). Returns n.
   int run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
   // run() in two halves (XEN_VERIFY_FETCH): submit() queues the same kernels and pinned copies behind whatever is
   // on the compute queues (a step graph) and returns at once; collect() waits for those copies and fills ids / vals

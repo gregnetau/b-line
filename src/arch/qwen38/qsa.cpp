@@ -1,4 +1,8 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
+
+#include "xenithium/arch/qwen38/dense_hint.hpp"
+#include "xenithium/load/dense_store.hpp"
+#include "xenithium/rt/fabric.hpp"
 #include "xenithium/arch/qwen38/qsa.hpp"
 
 #include <cstdlib>
@@ -37,10 +41,12 @@ QsaSet QsaSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
       const std::string L = std::string(kPrefix) + "layers." + std::to_string(l) + ".self_attn.";
       auto raw = [&](const std::string &t) { return reinterpret_cast<const kernels::qsa_bf16 *>(dense.at(c, L + t).ptr); };
       kernels::QsaWeights w;
-      // read once a step among the other layers' weights: their 1-8-row loads past L2 (kernels::DenseL2)
-      w.qkv = kernels::streamed(dense.at(c, L + "q_proj.weight").dense());
-      w.idx = kernels::streamed(dense.at(c, L + "indexer.index_qk_proj.weight").dense());
-      w.o = kernels::streamed(dense.at(c, L + "o_proj.weight").dense());
+      // read once a step among the other layers' weights: their 1-8-row loads past L2 (kernels::DenseL2; on an
+      // integrated GPU the large ones through L2: streamed_for, dense_hint.hpp)
+      const bool igpu = card_integrated(dense.fabric().ze_device(static_cast<size_t>(c)));
+      w.qkv = streamed_for(dense.at(c, L + "q_proj.weight").dense(), igpu);
+      w.idx = streamed_for(dense.at(c, L + "indexer.index_qk_proj.weight").dense(), igpu);
+      w.o = streamed_for(dense.at(c, L + "o_proj.weight").dense(), igpu);
       w.q_norm = raw("q_norm.weight");
       w.k_norm = raw("k_norm.weight");
       w.iq_norm = raw("indexer.q_layernorm.weight");

@@ -312,7 +312,7 @@ sycl::event select_part(sycl::queue &q, const float *logits, int ld, int rows, i
   });
 }
 
-// A row wider than one sub-group's 512 super tiles (TP1's whole vocabulary: 970) in head_select_parts(n) equal parts, each
+// A row wider than one sub-group's 1,024 super tiles (16 lanes x kHsNP; TP1's whole vocabulary is 970: one part) in head_select_parts(n) equal parts, each
 // its own top T: the row's list is the parts' lists one after the other (P x T tiles, ascending).
 template <bool BF16>
 sycl::event select_tiles(sycl::queue &q, const float *logits, int ld, int rows, int n, int T, void *scratch, int32_t *tiles,

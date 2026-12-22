@@ -5,7 +5,7 @@
 # build-release.sh - the prebuilt-engine release scripts/install.sh + scripts/bline-engine-fetch.py consume:
 # verify the build's 8 artifacts, stage the flat bline-engine/ folder, write the inner manifest.json and
 # SHA256SUMS, pack a byte-reproducible .tar.gz, then the sibling .sha256 and .manifest.json. Intel's own
-# oneAPI runtime .so files (libsycl*, libdnnl*, libur_*) are never bundled: the host supplies oneAPI 2026.2
+# oneAPI runtime .so files (libsycl*, libdnnl*, libur_*) are never bundled: the host supplies oneAPI 2026.2+
 # and scripts/b70/get-neo-26.44.sh supplies compute-runtime 26.44. Run --help for flags and env.
 # One run packs one variant: --variant names the tarball (default bmg, the unified B70/B65/B60 build) and
 # --pci-ids lists the GPU device ids the manifest targets (default e223,e222,e211). Every tarball left in
@@ -227,10 +227,13 @@ emit_manifest_json() {
   # <files.tsv> <dest>: json.dumps(sort_keys=True, indent=2). The tarball object is added only when
   # TARBALL_JSON is set, so the inner manifest.json stays free of the circular tarball hash.
   python3 - "$1" > "$2.tmp" <<'PY'
-import json, os, sys
+import json, os, re, sys
 
 def env(key, default="unknown"):
     return os.environ.get(key) or default
+
+m_oa = re.search(r"(?:^|[^0-9])(20\d{2}\.\d+)", env("ICPX_VERSION", ""))
+oneapi_rt = m_oa.group(1) if m_oa else "2026.2"
 
 files = [{"path": p, "sha256": s, "size": int(n), "mode": m} for p, s, n, m in
          (line.rstrip("\n").split("\t") for line in open(sys.argv[1], encoding="utf-8") if line.strip())]
@@ -244,7 +247,7 @@ manifest = {
                "sycl_device": "bmg", "variant": env("VARIANT", "bmg"),
                "pci_ids": json.loads(os.environ.get("PCI_JSON") or "[]")},
     "requirements": {"os_id": "ubuntu", "os_version": "26.04", "kernel_min": "7.0", "glibc_min": "2.39",
-                     "oneapi_runtime": "2026.2", "onednn_soname": "libdnnl.so.3",
+                     "oneapi_runtime": oneapi_rt, "onednn_soname": "libdnnl.so.3",
                      "compute_runtime": "26.44.40734.8", "igc_version": "2.43.9",
                      "gmmlib_version": "22.10.2", "ze_loader_min": "1.32.0"},
     "toolchain": {"icpx_version": env("ICPX_VERSION"), "ocloc_version": env("OCLOC_VERSION"),

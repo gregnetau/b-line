@@ -159,6 +159,7 @@ std::vector<int32_t> StepModelAdapter::first_drafts(int slot, int32_t first, int
   m_.drop_fetched();
   m_.use_slot(slot);
   const int seqs = std::max(1, sequences);
+  if (!m_.has_drafter() && !m_.has_dflash()) return {};
   if (!m_.mtp_drafts(seqs)) {  // the prompt is in the DFlash drafter's context; depth 0 drafts nothing
     // (with the MTP layer beside it, its KV row of the prompt's last token is redone when needed)
     if (depth < 1 && !m_.has_drafter()) return {};
@@ -213,6 +214,13 @@ int StepModelAdapter::pass1_next(const std::vector<SpecAccept> &a, int32_t *nx) 
 std::vector<std::vector<int32_t>> StepModelAdapter::accept(const std::vector<SpecAccept> &a) {
   m_.drop_fetched();
   if (static_cast<int>(a.size()) != vsegs_) throw std::invalid_argument("qwen38 adapter: one accept per verified segment");
+  if (!m_.has_drafter() && !m_.has_dflash()) {
+    std::vector<int> keep;
+    keep.reserve(static_cast<size_t>(vsegs_));
+    for (const auto &x : a) keep.push_back(x.n);
+    m_.commit_batch(keep);
+    return std::vector<std::vector<int32_t>>(static_cast<size_t>(vsegs_));
+  }
   return m_.mtp_drafts(vsegs_) ? accept_mtp(a) : accept_dflash(a);
 }
 

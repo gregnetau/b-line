@@ -1,4 +1,5 @@
 #include "xenithium/arch/qwen35/mtp.hpp"
+#include "xenithium/arch/common/dense_hint.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -59,13 +60,14 @@ Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacit
     cd.norm_out = vec(M + "norm.weight");
     cd.in_ln = vec(L + "input_layernorm.weight");
     cd.post_ln = vec(L + "post_attention_layernorm.weight");
-    cd.fc = at(M + "fc.weight").dense();
-    cd.gate_up = at(L + "mlp.gate_proj.weight").dense();
-    cd.down = at(L + "mlp.down_proj.weight").dense();
+    const bool igpu = arch::card_integrated(fab.ze_device(static_cast<size_t>(c)));
+    cd.fc = arch::streamed_for(at(M + "fc.weight").dense(), igpu);
+    cd.gate_up = arch::streamed_for(at(L + "mlp.gate_proj.weight").dense(), igpu);
+    cd.down = arch::streamed_for(at(L + "mlp.down_proj.weight").dense(), igpu);
     k::GqaShape s{cfg.hidden, cfg.q_heads, cfg.kv_heads, C, c, static_cast<float>(cfg.rms_eps), opt.kv};
     shape_.push_back(s);
-    cd.attn.qkv_d = at(L + "self_attn.q_proj.weight").dense();
-    cd.attn.o_d = at(L + "self_attn.o_proj.weight").dense();
+    cd.attn.qkv_d = arch::streamed_for(at(L + "self_attn.q_proj.weight").dense(), igpu);
+    cd.attn.o_d = arch::streamed_for(at(L + "self_attn.o_proj.weight").dense(), igpu);
     cd.attn.q_norm = vec(L + "self_attn.q_norm.weight");
     cd.attn.k_norm = vec(L + "self_attn.k_norm.weight");
     if (cd.fc.n != H || cd.fc.k != 2 * H / C || cd.gate_up.n != 2 * ipc_ || cd.gate_up.k != H || cd.down.n != H || cd.down.k != ipc_ ||

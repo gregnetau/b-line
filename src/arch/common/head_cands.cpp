@@ -11,7 +11,7 @@ namespace xenithium::arch {
 namespace k = kernels;
 
 HeadCands::HeadCands(Fabric &fab, int vocab_per_card, int max_rows) : fab_(fab), vpc_(vocab_per_card), rows_(max_rows) {
-  // tiles per row and card: kHeadTilesMax per part (a row past 8,192 tiles - TP1's whole vocabulary - selects per part)
+  // tiles per row and card: kHeadTilesMax per part (a row past 16,384 tiles selects per part; TP1's whole vocabulary is one part)
   const size_t C = fab_.size(), T = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
   for (size_t c = 0; c < C; ++c) {
     scratch_.push_back(fab_.alloc(c, k::head_select_scratch_bytes(vpc_)));

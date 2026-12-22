@@ -12,6 +12,7 @@
 #include <random>
 #include <vector>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <sycl/sycl.hpp>
@@ -162,15 +163,27 @@ int main(int argc, char **argv) {
   }
   std::printf("ds41_idx_xmx_card: %s\n", fails ? "FAILED" : "all passed");
   if (fails) return 1;
-  // c840: the production dispatch. Re-exec with XEN_DS41_IDX_XMX=1 (parsed once per process): attn_idx_score_fast must take the XMX kernel and
-  // write the same score buffer as a direct XMX call.
+  // c840: the production dispatch. Run again with XEN_DS41_IDX_XMX=1 (parsed once per process): attn_idx_score_fast must take the XMX kernel and
+  // write the same score buffer as a direct XMX call. In a child process: an execv of this one replaced its address space under a live
+  // SYCL / Level Zero runtime (its queue, context and copy engine still mapped to the old pages), and the copy engine faulted on them
+  // (xe "Engine memory CAT error", class=bcs) and hung the new image (Arc B390: the ctest timeout every run).
   setenv("XEN_DS41_IDX_XMX", "1", 1);
   std::fflush(stdout);
-  char arg0[] = "dispatch";
-  char *av[] = {argv[0], arg0, nullptr};
-  execv("/proc/self/exe", av);
-  std::printf("FAIL: re-exec for the dispatch check failed\n");
-  return 1;
+  const pid_t pid = fork();
+  if (pid == 0) {
+    char arg0[] = "dispatch";
+    char *av[] = {argv[0], arg0, nullptr};
+    execv("/proc/self/exe", av);
+    static const char msg[] = "FAIL: exec for the dispatch check failed\n";  // async-signal-safe after fork
+    (void)!write(STDOUT_FILENO, msg, sizeof msg - 1);
+    _exit(1);
+  }
+  int status = 0;
+  if (pid < 0 || waitpid(pid, &status, 0) != pid) {
+    std::printf("FAIL: fork for the dispatch check failed\n");
+    return 1;
+  }
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
 int dispatch_check() {

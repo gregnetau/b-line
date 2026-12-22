@@ -1282,6 +1282,13 @@ mark_done checks
 ENGINE_MANIFEST=${BLINE_ENGINE_MANIFEST:-$DATA/engine-release.json}
 USE_PREBUILT=0; ENGINE_REASON=; ONEAPI_RT=; PREBUILT_ELIGIBLE=0
 oneapi_find() { ( set +eu; . "$REPO/scripts/oneapi-env.sh" >/dev/null 2>&1; command -v icpx >/dev/null 2>&1 && icpx --version 2>/dev/null | head -1 ) 2>/dev/null || true; }
+# oneapi_ver_ok TEXT : true when TEXT contains a oneAPI release YYYY.M >= 2026.2 (2026.2, 2026.3, 2027.x, ...)
+oneapi_ver_ok() {
+  local s=${1:-} maj min
+  [[ $s =~ (^|[^0-9])(20[0-9]{2})\.([0-9]+) ]] || return 1
+  maj=$((10#${BASH_REMATCH[2]})); min=$((10#${BASH_REMATCH[3]}))
+  (( maj > 2026 || (maj == 2026 && min >= 2) ))
+}
 # oneapi_runtime_ver ROOT : the newest oneAPI release (YYYY.M) under ROOT whose run-time libraries are installed.
 # Three layouts on disk, all accepted: the umbrella one (ROOT/<ver>/lib/libdnnl.so*, one level below the root), the
 # apt component one (ROOT/<component>/<ver>/lib/, oneDNN's libdnnl.so* or the SYCL runtime's libsycl.so*) and a
@@ -1353,7 +1360,7 @@ prebuilt_verdict() {
 }
 
 # ---- 2 runtime --------------------------------------------------------------------------------------------------
-step 2 "runtime (Intel GPU driver 26.44, Level Zero loader, oneAPI 2026.2)"
+step 2 "runtime (Intel GPU driver 26.44, Level Zero loader, oneAPI 2026.2+)"
 neo_ok() { [ -e "$NEO_DIR/root/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1" ] && [ -x "$NEO_DIR/root/usr/bin/ocloc-26.44.1" ]; }
 if neo_ok && [ $FORCE = 0 ]; then skip "driver already unpacked in $NEO_DIR"
 else
@@ -1401,7 +1408,7 @@ else
   [ -e "$ZE_LOADER_DIR" ] || added dir "$ZE_LOADER_DIR"; [ -e "$ZE_LOADER_DIR.src" ] || added dir "$ZE_LOADER_DIR.src"
   act "build the loader" env ZE_LOADER_DIR="$ZE_LOADER_DIR" "$SCRIPTS/b70/build-ze-loader.sh"
 fi
-if [ -n "$ICPX" ] && [[ $ICPX == *2026.2* ]]; then ok "oneAPI 2026.2 found ($ICPX)"
+if [ -n "$ICPX" ] && oneapi_ver_ok "$ICPX"; then ok "oneAPI 2026.2+ found ($ICPX)"
 elif [ $USE_PREBUILT = 1 ] && [ -z "$ICPX" ] && [ -n "$ONEAPI_RT" ]; then
   ok "oneAPI runtime $ONEAPI_RT found under ${ONEAPI_ROOT:-/opt/intel/oneapi} (libdnnl.so* / libsycl.so*): the pinned prebuilt engine runs on the runtime libraries, so no oneAPI package is installed here"
 elif [ $PREBUILT_ELIGIBLE = 1 ] && [ -z "$ICPX" ] && [ -z "$ONEAPI_RT" ]; then
@@ -1426,7 +1433,7 @@ elif [ $PREBUILT_ELIGIBLE = 1 ] && [ -z "$ICPX" ] && [ -z "$ONEAPI_RT" ]; then
     fi
   else die "install the oneAPI 2026.2 runtime and libze1 as described above, then run again."; fi
 else
-  if [ -n "$ICPX" ]; then warn "found a different oneAPI compiler: $ICPX. B-Line needs 2026.2."; else info "oneAPI 2026.2 (Intel's compiler and oneDNN) was not found."; fi
+  if [ -n "$ICPX" ]; then warn "found an older oneAPI compiler: $ICPX. B-Line needs oneAPI 2026.2 or newer (2026.2+)."; else info "oneAPI 2026.2+ (Intel's compiler and oneDNN) was not found."; fi
   info "How to get it (Intel's official apt repository, needs root):"
   info "  1. add Intel's key and source (the key is in docker/keys/oneapi.pub; scripts/install-deps.sh checks its sha256)"
   info "     deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main"
@@ -1436,12 +1443,12 @@ else
   info "A newer GPU runtime already installed (say 26.44) is kept, never downgraded (only --allow-downgrade does that). If the PPA's"
   info "file store (launchpad.net) does not answer, it stops after about 2 minutes: then use the two apt packages in step 2 above."
   info "B-Line itself runs on the unpacked 26.44 runtime. If you want less on your system, do steps 1 and 2 by hand instead."
-  info "Already installed elsewhere? export XEN_ONEAPI=<its 2026.2 folder> (or ONEAPI_ROOT) and run again."
+  info "Already installed elsewhere? export XEN_ONEAPI=<its oneAPI 2026.2+ folder> (or ONEAPI_ROOT) and run again."
   if confirm_sudo "run scripts/install-deps.sh: Intel's oneAPI apt source + the kobuk-team intel-graphics PPA, apt pins, oneAPI 2026.2, build tools, GPU packages"; then
     act "install oneAPI and build tools" sudo "$REPO/scripts/install-deps.sh"
     ICPX=$(oneapi_find)
-    [ $DRY = 1 ] || { [[ $ICPX == *2026.2* ]] || die "oneAPI 2026.2 still not found after install-deps.sh."; }
-  else die "install oneAPI 2026.2 as described above, then run again."; fi
+    [ $DRY = 1 ] || { oneapi_ver_ok "$ICPX" || die "oneAPI 2026.2+ still not found after install-deps.sh."; }
+  else die "install oneAPI 2026.2 or newer (2026.2+) as described above, then run again."; fi
 fi
 # oneDNN: the build takes libdnnl.so where CMake finds it ($DNNLROOT/lib first, then oneAPI's) and wants its headers
 # beside it (lib/../include/oneapi/dnnl/dnnl.hpp).

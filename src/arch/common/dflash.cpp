@@ -1,5 +1,6 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/arch/common/dense_hint.hpp"
 #include "xenithium/util/wsl.hpp"
 #include <cstdlib>
 #include <string_view>
@@ -165,11 +166,21 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   need(c.window >= 2, "sliding_window");
   // GPTQ int4 Linears (dflash_dense_plan): the loader reads scale x (code - 8) per 128-k group, in order
   if (const json::Value *q = t.get("quantization_config"); q && !q->is_null()) {
-    need(ModelConfig::str_or(*q, "quant_method", "") == "gptq", "quantization_config: quant_method gptq");
-    need(ModelConfig::need_int(*q, "bits") == 4 && ModelConfig::need_int(*q, "group_size") == k::kW4Group, "quantization_config: bits 4, group_size 128");
+    const std::string qm = ModelConfig::str_or(*q, "quant_method", "");
     const json::Value *sym = q->get("sym"), *act = q->get("desc_act");
-    need(sym && sym->is_bool() && sym->b, "quantization_config: sym true");
-    need(!act || !act->is_bool() || !act->b, "quantization_config: desc_act true (act order) is not implemented");
+    const bool gptq_ok = (qm == "gptq") &&
+                         (ModelConfig::int_or(*q, "bits", -1) == 4) &&
+                         (ModelConfig::int_or(*q, "group_size", -1) == k::kW4Group) &&
+                         (sym && sym->is_bool() && sym->b) &&
+                         (!act || !act->is_bool() || !act->b);
+    if (!gptq_ok) {
+      const std::string kind = qm.empty() ? "unknown" : qm;
+      throw std::runtime_error(
+          "dflash: unsupported pre-quantized drafter checkpoint (quant_method='" + kind +
+          "'; only BF16/FP16 safetensors or symmetric GPTQ 4-bit group_size=128 without desc_act are supported). "
+          "Pass a standard BF16 safetensors drafter (e.g. DBlaze-P8 / DBlaze-P7 or the BF16 assistant) "
+          "with --drafter-int4 1 to quantize on load.");
+    }
   }
   return c;
 }
@@ -179,8 +190,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   const int C = static_cast<int>(fab.size());
   if (C != 1 && C != 2 && C != 4) throw std::runtime_error("dflash: runs on one card (TP1), two (TP2) or four (TP4)");
   if (opt.slots < 1 || opt.slots > k::kMaxSegs) throw std::invalid_argument("dflash: slots 1..64");
-  if (opt.tree_noise == DFlashOptions::TreeNoise::always && cfg_.kind != DFlashConfig::Kind::dspine)
-    throw std::invalid_argument("dflash: tree noise (--drafter-tree-noise on) scores DSpine trees; " + dir + " is a DFlash 2 drafter");
+  // DFlash-2 coupled tree noise (df_tree / df_tree_noise) supports --drafter-tree-noise on.
   const char *vmap_env = std::getenv("XEN_DRAFT_VOCAB_MAP");
   const bool has_vmap = (vmap_env && vmap_env[0] != '\0');
   if ((!tcfg.gather && static_cast<int>(tcfg.embed.size()) != C) || (opt.vocab == 0 && !has_vmap && static_cast<int>(tcfg.lm.size()) != C))
@@ -328,8 +338,14 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       bytes_[static_cast<size_t>(c)] += b;
       return p;
     };
-    cd.fc = at("fc.weight").dense();
-    if (!ds) cd.sel = at("candidate_selector.hidden_projection.weight").dense();
+    const bool igpu = arch::card_integrated(fab.ze_device(static_cast<size_t>(c)));
+    k::w4_set_device_integrated(q.get_device(), igpu);
+    auto stream_lm = [&](arch::LmMat m) {
+      if (!m.is_w4()) m.d = arch::streamed_for(m.d, igpu);
+      return m;
+    };
+    cd.fc = arch::streamed_for(at("fc.weight").dense(), igpu);
+    if (!ds) cd.sel = arch::streamed_for(at("candidate_selector.hidden_projection.weight").dense(), igpu);
     cd.hnorm = vec("hidden_norm.weight");
     cd.fnorm = vec("norm.weight");
     if (cd.fc.n != H || cd.fc.k != fcols_ || (!ds && (cd.sel.n != cfg_.sel_rank || cd.sel.k != H))) throw std::runtime_error("dflash: fc / selector slice shapes");
@@ -343,14 +359,14 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       if (!ds) {
         ly.abase = vec(P + "attention_conv.base_kernel");
         ly.mbase = vec(P + "mlp_conv.base_kernel");
-        ly.aproj = at(P + "attention_conv.kernel_projection.weight").dense();
-        ly.mproj = at(P + "mlp_conv.kernel_projection.weight").dense();
+        ly.aproj = arch::streamed_for(at(P + "attention_conv.kernel_projection.weight").dense(), igpu);
+        ly.mproj = arch::streamed_for(at(P + "mlp_conv.kernel_projection.weight").dense(), igpu);
       }
-      ly.q = lm_mat(at(P + "self_attn.q_proj.weight"));
-      ly.kv = at(P + "self_attn.k_proj.weight").dense();
-      ly.o = lm_mat(at(P + "self_attn.o_proj.weight"));
-      ly.gate_up = lm_mat(at(P + "mlp.gate_proj.weight"));
-      ly.down = lm_mat(at(P + "mlp.down_proj.weight"));
+      ly.q = stream_lm(lm_mat(at(P + "self_attn.q_proj.weight")));
+      ly.kv = arch::streamed_for(at(P + "self_attn.k_proj.weight").dense(), igpu);
+      ly.o = stream_lm(lm_mat(at(P + "self_attn.o_proj.weight")));
+      ly.gate_up = stream_lm(lm_mat(at(P + "mlp.gate_proj.weight")));
+      ly.down = stream_lm(lm_mat(at(P + "mlp.down_proj.weight")));
       if (ly.q.n != hq_ * D || ly.q.k != H || ly.kv.n != kvn || ly.kv.k != H || ly.o.n != H || ly.o.k != hq_ * D || ly.aproj.n != proj_n ||
           ly.mproj.n != proj_n || ly.gate_up.n != 2 * ipc_ || ly.down.n != H || ly.down.k != ipc_)
         throw std::runtime_error("dflash: unexpected layer slice shapes (layer " + std::to_string(l) + ")");
@@ -364,7 +380,8 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       cd.layers.push_back(ly);
     }
     if (head_n_ > 0) {
-      head_w_.push_back(lm_mat(head_store_->at(c, "lm_head.weight")));
+      head_w_.push_back(lm_mat(head_store_->at(c, "lm_head.weight")));  // lm_head kept L2-cached (non-streamed)
+      if (head_w_.back().is_w4()) k::w4_set_cached(head_w_.back().w4.w);
       if (head_w_.back().n != head_n_ || head_w_.back().k != H) throw std::runtime_error("dflash: draft head slice shape");
       if (c == 0 && !vocab_map_h_.empty()) {
         vocab_map_d_ = static_cast<int32_t *>(dev(vocab_map_h_.size() * sizeof(int32_t)));
@@ -821,6 +838,8 @@ void DFlash::load_dspine(const std::string &dir, const std::string &target_dir) 
 DFlash::~DFlash() {
   for (size_t c = 0; c < fab_.size(); ++c) fab_.compute(c).wait();
   graphs_.clear();
+  for (const auto &hw : head_w_)
+    if (hw.is_w4()) k::w4_clear_cached(hw.w4.w);
   for (auto &cd : cards_)
     for (void *p : cd.mem) fab_.release(p);
   if (host_) fab_.release(host_);
@@ -866,6 +885,16 @@ k::DsTreeNoise ds_tree_noise(DFlashOptions::TreeNoise mode, const k::DraftNoiseR
     case DFlashOptions::TreeNoise::off: return {};
     case DFlashOptions::TreeNoise::always: return {rec};
     case DFlashOptions::TreeNoise::by_temperature:  // core::Sampler's inv_t is 1.0f / T: equal at T = the bound
+      return {rec, 1.0f / static_cast<float>(kTreeNoiseFromTemperature)};
+  }
+  return {};
+}
+
+k::DfTreeNoise df_tree_noise(DFlashOptions::TreeNoise mode, const k::DraftNoiseRec *rec) {
+  switch (mode) {
+    case DFlashOptions::TreeNoise::off: return {};
+    case DFlashOptions::TreeNoise::always: return {rec};
+    case DFlashOptions::TreeNoise::by_temperature:
       return {rec, 1.0f / static_cast<float>(kTreeNoiseFromTemperature)};
   }
   return {};
@@ -1052,7 +1081,8 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       const int vmap_n = static_cast<int>(vocab_map_h_.size());
       if (tree > 0)  // the best-first tree (its words in the drafts' buffers)
         k::df_tree(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, tree, static_cast<float>(opt_.tree_cut), cd.drafts,
-                   static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.0)), vocab_map_d_, vmap_n);  // DFlash 2's auto 1
+                   static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.0)), vocab_map_d_, vmap_n,
+                   df_tree_noise(opt_.tree_noise, cd.noise));  // DFlash 2's auto 1 + DICE coupled tree noise
       else
         k::df_select(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, cd.drafts, cd.noise, vocab_map_d_, vmap_n);
     }

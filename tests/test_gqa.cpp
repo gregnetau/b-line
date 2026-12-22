@@ -1254,7 +1254,10 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int ncards) {
   // a call of fewer work-groups than a wave splits each over the context (the tail
   // switch): the identity gates below run unsplit; the split is gated by bound right after
   const int tail0 = k::gqa_attn_fa_tail();
-  k::gqa_attn_fa_set_tail(1);  // the last-wave tail only (no split at this size)
+  // No tail split for the identity gates. Mode 1 (the last-wave tail only) does not split this call on a 32-core card
+  // (it is under one wave), but the wave is cores x 32 threads: on a smaller device (a 12-core Arc B390) the same call
+  // fills a wave and its last partial wave splits, which sums in another order (gated by bound below, not by identity).
+  k::gqa_attn_fa_set_tail(0);
   for (const int rpg : fa_rpg) {
     chunk(237, 300, x2, k::kGqaAttnFa, rpg);
     const bool same_attn = rd16(*cards[0].q, rs[0].attn, 237ull * ok) == stg;
@@ -1356,8 +1359,13 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int ncards) {
     same &= attn_now() == o_block;
     chunk(237, 300, x2, k::kGqaAttnBatch);
     same &= attn_now() == o_batch;
-    chunk(237, 300, x2, k::kGqaAttnFa);
-    same &= attn_now() == stg;
+    {
+      const int tail = k::gqa_attn_fa_tail();
+      k::gqa_attn_fa_set_tail(0);  // vs staged's bits: unsplit, as for the identity gates above (a small device splits the last wave)
+      chunk(237, 300, x2, k::kGqaAttnFa);
+      same &= attn_now() == stg;
+      k::gqa_attn_fa_set_tail(tail);
+    }
     chunk(237, 300, x2, k::kGqaAttnFa, 0, false);
     same &= attn_now() == o_fa_hi;
     expect(same, label + " staged (" + std::to_string(small) + " rows), block, batch and fa bodies, permuted page table == identity (attn)");

@@ -183,9 +183,13 @@ const char *mem_kind_name(ze_memory_type_t type);
 // the device memory this process allocated through Context::alloc (device_bytes_in_use) and XEN_WSL_VRAM_MARGIN_GIB
 // (default 1.0). Every budget that reads this (the auto hot-expert count, an auto KV pool) then works as on Linux, with
 // that margin; outside WSL mode nothing changes (ok = false as before).
+//
+// Integrated GPU (DeviceInfo::integrated, e.g. Panther Lake Arc B390): there is no device-local memory, so the state is
+// an estimate as well: /proc/meminfo's MemAvailable (at most Level Zero's total, less what this process allocated)
+// less XEN_IGPU_MARGIN_GIB (default 4.0). Discrete cards never take this path.
 struct VramState {
   bool ok = false;
-  bool estimated = false;  // the WSL2 estimate, not sysman's reading
+  bool estimated = false;  // an estimate (WSL2, or an integrated GPU's shared memory), not sysman's reading
   uint64_t size = 0, free = 0;
 };
 VramState vram_state(const DeviceInfo &card);

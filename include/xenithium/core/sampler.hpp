@@ -119,6 +119,14 @@ class Sampler {
   // left empty (every candidate -inf) needs the full row: speculate_row / sample_cands must not be called then
   // (row.idx.empty() && row.pick < 0); sample_cands returns -1 in that case without drawing.
   bool cands_ok(int T) const;
+  // True when on-device GPU sampling can handle this request directly without penalties/logit_bias.
+  bool gpu_sample_ok() const {
+    return p_.temperature >= 0.0f && p_.top_k <= 2048 && p_.logit_bias.empty() &&
+           p_.repetition_penalty == 1.0f && p_.frequency_penalty == 0.0f && p_.presence_penalty == 0.0f;
+  }
+  uint64_t key() const { return key_; }
+  uint64_t n_out() const { return n_out_; }
+  const SamplingParams &params() const { return p_; }
   void prepare_cands(const int32_t *ids, const float *vals, int n, Row &row) const;
   int32_t sample_cands(const int32_t *ids, const float *vals, int n);
 

@@ -5,7 +5,7 @@
 The container route needs no oneAPI, no compiler and no build tools on the host: the image `ghcr.io/nxtlvlyt/b-line:<version>`
 carries the engine, the SYCL runtime, oneDNN, the Level Zero loader and the Intel GPU user-mode driver. The host supplies
 only the kernel driver (`xe`, Linux 7.0+) and `/dev/dri`. This is also the supported route on **Ubuntu 24.04** hosts, where
-`glibc 2.39` cannot install the oneAPI 2026.2 apt packages directly. On Windows 11 under WSL2, see [wsl.md](wsl.md).
+`glibc 2.39` cannot install the oneAPI 2026.2+ apt packages directly (and Docker does not touch host oneAPI). On Windows 11 under WSL2, see [wsl.md](wsl.md).
 
 **Status:** the recipe is prepared and tested offline (`tests/install/test-docker.py`); the image itself is published by
 the release CI (`ci/release-artifacts.yml`, moving into `.github/workflows/` in a follow-up) once enabled on release tags. Nothing is published

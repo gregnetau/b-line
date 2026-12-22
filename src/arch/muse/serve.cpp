@@ -23,7 +23,7 @@ namespace {
 
 // the drafter's depth: Muse uses --drafter-wide N as its fixed chain depth (drafts per pass, 1..15; default 7 = the
 // 8-row verify the competitor's n_max 6 also lands on)
-int drafter_depth_of(const serve::Options &o) { return o.drafter_wide > 0 ? o.drafter_wide : 7; }
+int drafter_depth_of(const serve::Options &o) { return o.drafter_wide > 0 ? o.drafter_wide : 15; }
 
 void check(const serve::Options &o) {
   if ((o.tp != 1 && o.tp != 2 && o.tp != 4) || o.card != 0)
@@ -48,9 +48,15 @@ void check(const serve::Options &o) {
   if (!o.drafter_model.empty() && o.drafter != 0) {
     if (!DFlashConfig::is_dflash(o.drafter_model))
       throw serve::OptionError("--drafter-model " + o.drafter_model + " is not a DFlash 2 / DSpine checkpoint (the Muse assistant is)");
-    const auto dc = DFlashConfig::load(o.drafter_model, 16);
-    if (dc.block != 16 || dc.kind != arch::DFlashConfig::Kind::dflash2)
-      throw serve::OptionError("--drafter-model " + o.drafter_model + ": the Muse assistant is a DFlash 2 block-16 drafter");
+    try {
+      const auto dc = DFlashConfig::load(o.drafter_model, 16);
+      if (dc.block != 16 || dc.kind != arch::DFlashConfig::Kind::dflash2)
+        throw serve::OptionError("--drafter-model " + o.drafter_model + ": the Muse assistant is a DFlash 2 block-16 drafter");
+    } catch (const serve::OptionError &) {
+      throw;
+    } catch (const std::exception &e) {
+      throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + e.what());
+    }
   }
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
 }
@@ -90,7 +96,7 @@ class Backend final : public serve::Backend {
       eo.drafter_depth = drafter_depth_of(o);
       eo.drafter_tree = o.drafter_tree;
       eo.drafter_tree_wide = o.drafter_tree_wide;
-      eo.draft_vocab = o.draft_vocab;
+      eo.draft_vocab = o.draft_vocab_explicit ? o.draft_vocab : 0;
       eo.drafter_cut = o.drafter_cut;
       eo.drafter_dense_bytes = o.drafter_int4 != 0 ? 4 : 1;
       eo.copy_lookup = o.copy_lookup != 0;
@@ -124,7 +130,7 @@ class Backend final : public serve::Backend {
       auto enc = std::make_unique<MuseVisionEncoder>(cpu_offload ? nullptr : fab_.get(), pack_dir, cpu_offload, o.threads);
       const VisionStats vst = enc->stats();
       vision_store_ = std::make_unique<MuseVisionStore>(std::move(enc), model_->vocab(), o.vision_max_pixels, o.vision_images);
-      media_hook_ = std::make_unique<MuseMediaHook>(*vision_store_);
+      media_hook_ = std::make_unique<MuseMediaHook>(*vision_store_, o.vision_ffmpeg);
       model_->set_vision_store(vision_store_.get());
       constexpr double G = 1073741824.0;
       std::fprintf(stderr,

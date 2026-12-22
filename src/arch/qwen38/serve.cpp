@@ -115,9 +115,21 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
-  mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
-  mo.decode_wire_bf16 = o.decode_wire == "bf16";    // auto = fp32 (a numerics change: opt-in)
-  mo.decode_moe_wire_bf16 = o.decode_moe_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
+  auto env_default_on = [](const char *name) {
+    const char *e = std::getenv(name);
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0;
+  };
+  mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (or BCS INT8-g32 on TP2)
+  mo.decode_wire_bf16 = o.decode_wire == "bf16";
+  mo.decode_moe_wire_bf16 = o.decode_moe_wire == "bf16";
+  // v1.4.5 Wave-2: INT8-g32 decode wires default ON when --decode-wire / --decode-moe-wire is auto (XEN_QWEN4_WIRE_I8=0 disables).
+  const bool q4_wire_i8 = env_default_on("XEN_QWEN4_WIRE_I8");
+  mo.decode_wire_i8 = o.tp > 1 && o.decode_wire == "auto" && q4_wire_i8;
+  mo.decode_moe_wire_i8 = o.tp > 1 && o.decode_moe_wire == "auto" && q4_wire_i8;
+  // v1.4.5 Wave-2: Level-Zero BCS 3-stage prefill AllReduce default ON on TP2 when --prefill-wire is auto (XEN_QWEN4_BCS_PREFILL=0 disables).
+  mo.prefill_bcs = o.tp == 2 && o.prefill_wire == "auto" && env_default_on("XEN_QWEN4_BCS_PREFILL");
+  mo.copy_lookup = o.copy_lookup != 0;
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
@@ -145,7 +157,12 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     if (!arch::DFlashConfig::is_dflash(o.drafter_model))
       throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + arch::block_drafter_dir_problem(o.drafter_model));
-    const auto dc = arch::DFlashConfig::load(o.drafter_model);
+    arch::DFlashConfig dc;
+    try {
+      dc = arch::DFlashConfig::load(o.drafter_model);
+    } catch (const std::exception &e) {
+      throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + e.what());
+    }
     const auto tc = Config::parse(cfg);
     // e.g. the 27B's drafter from an env shared with qwen35; a config without num_target_layers (0: RadixArk's Qwen4 DFlash 2)
     // is checked by its target_layer_ids at load

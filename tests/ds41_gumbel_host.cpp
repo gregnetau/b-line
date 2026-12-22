@@ -145,7 +145,23 @@ static void test_tree() {
   }
 }
 
+// The top 24-bit code (h >> 40 == 2^24 - 1) used to round u to exactly 1 (+inf noise): find tokens that draw it, check
+// the noise is finite there (and the largest any code gives: -log(-log(1 - 2^-24)) ~ 16.6).
+static void test_top_code() {
+  int found = 0;
+  for (uint32_t t = 0; t < (1u << 28) && found < 3; ++t) {
+    const uint64_t h = xenithium::util::mix64(7 ^ xenithium::util::mix64(0 * 0x9e3779b97f4a7c15ull ^ t));
+    if ((h >> 40) != 0xFFFFFFu) continue;
+    ++found;
+    const float g = xenithium::util::gumbel(7, 0, static_cast<int32_t>(t));
+    std::printf("top code at token %u: gumbel %.4f\n", t, g);
+    CHECK(std::isfinite(g) && g > 16.f && g < 17.f);
+  }
+  CHECK(found > 0);
+}
+
 int main() {
+  test_top_code();
   test_single();
   test_chain();
   test_tree();

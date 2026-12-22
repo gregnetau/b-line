@@ -201,7 +201,7 @@ machine busy 1; ( python3 -I -m http.server $BP --bind 127.0.0.1 >/dev/null 2>&1
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$BP") 2>/dev/null && break; sleep 0.1; done; inst --dry-run --port $BP
 chk "busy port stops" bash -c "[ $RC != 0 ] && grep -q \"port $BP is already in use\" <<<\"\$1\"" _ "$OUT"; kill "$(cat "$W/busy.pid")" 2>/dev/null; rm -f "$W/busy.pid"
 machine noone 1; ONEAPI=$W/empty-oneapi inst --dry-run --port $BP
-chk "oneAPI missing: explains the official apt route and asks before sudo" bash -c "grep -q 'oneAPI 2026.2 (Intel' <<<\"\$1\" && grep -q 'apt.repos.intel.com/oneapi' <<<\"\$1\" && grep -q 'intel-oneapi-compiler-dpcpp-cpp-2026.2' <<<\"\$1\" && grep -q 'would ask before sudo' <<<\"\$1\"" _ "$OUT"
+chk "oneAPI missing: explains the official apt route and asks before sudo" bash -c "grep -q 'oneAPI 2026.2+ (Intel' <<<\"\$1\" && grep -q 'apt.repos.intel.com/oneapi' <<<\"\$1\" && grep -q 'intel-oneapi-compiler-dpcpp-cpp-2026.2' <<<\"\$1\" && grep -q 'would ask before sudo' <<<\"\$1\"" _ "$OUT"
 ONEAPI=$W/empty-oneapi inst --yes --port $BP
 chk "oneAPI missing, no terminal, no --sudo: stops before any sudo" bash -c "[ $RC != 0 ] && grep -q 'No terminal to ask on' <<<\"\$1\" && grep -q 'resumes here' <<<\"\$1\" && [ '$(calls sudo)' = 0 ]" _ "$OUT"
 chk "oneAPI missing: the finished runtime steps are remembered" grep -qx 'done:checks' "$D/home/.bline/state"
@@ -572,7 +572,7 @@ BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine cond 1; mkdir -p "$D/conda/bin" "$D/conda/lib" "$D/dnnl/lib" "$D/dnnl/include/oneapi/dnnl"
 cp "$D/oneapi/compiler/2026.2.0/bin/icpx" "$D/conda/bin/icpx"; : > "$D/conda/lib/libdnnl.so"; : > "$D/dnnl/lib/libdnnl.so"; : > "$D/dnnl/include/oneapi/dnnl/dnnl.hpp"
 ONEAPI=$W/empty-oneapi XONE=$D/conda inst_hf --yes --port $((BP+98))
-chk "oneAPI via XEN_ONEAPI=<conda env>: found; oneDNN without headers stops before the build, names XEN_DNNL_ROOT" bash -c "[ $RC != 0 ] && grep -q 'oneAPI 2026.2 found' <<<\"\$1\" && grep -q 'has libdnnl.so but not its headers' <<<\"\$1\" && grep -q XEN_DNNL_ROOT <<<\"\$1\" && [ '$(calls build)' = 0 ]" _ "$OUT"
+chk "oneAPI via XEN_ONEAPI=<conda env>: found; oneDNN without headers stops before the build, names XEN_DNNL_ROOT" bash -c "[ $RC != 0 ] && grep -q 'oneAPI 2026.2+ found' <<<\"\$1\" && grep -q 'has libdnnl.so but not its headers' <<<\"\$1\" && grep -q XEN_DNNL_ROOT <<<\"\$1\" && [ '$(calls build)' = 0 ]" _ "$OUT"
 ONEAPI=$W/empty-oneapi XONE=$D/conda XDNNL=$D/dnnl inst_hf --yes --port $((BP+98))
 chk "...with XEN_DNNL_ROOT: builds and serves; the layout keeps both for later starts" bash -c "[ $RC = 0 ] && grep -q 'oneDNN found ($D/dnnl/lib' <<<\"\$1\" && grep -qxF 'xen_oneapi=$D/conda' '$D/home/.bline/layout' && grep -qxF 'xen_dnnl_root=$D/dnnl' '$D/home/.bline/layout'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1

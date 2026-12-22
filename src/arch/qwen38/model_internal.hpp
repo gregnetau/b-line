@@ -15,6 +15,7 @@
 #include <tuple>
 #include <vector>
 
+#include <level_zero/ze_api.h>
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/mrope.hpp"
 #include "xenithium/kernels/linear_attention/gdn.hpp"
@@ -123,6 +124,19 @@ struct Model::Card {
     int32_t *lp_tgt = nullptr;           // [lp_rows]
     float *lp_xt = nullptr;              // [lp_rows]
     float *lp_rec = nullptr;             // [lp_rows][kLpRec]
+    // v1.4.5 Wave-2: Level-Zero BCS 3-stage pipelined INT8-g32 prefill AllReduce (TP2, XEN_QWEN4_BCS_PREFILL).
+    static constexpr int kBcsMaxLanes = 4;
+    static constexpr int kBcsEvRing = 16;
+    uint8_t *bcs_send[2] = {};
+    uint8_t *bcs_recv[2] = {};
+    uint32_t *bcs_flags = nullptr;
+    uint32_t *bcs_tab = nullptr;
+    ze_command_list_handle_t bcs_list = nullptr;
+    ze_event_pool_handle_t bcs_epool = nullptr;
+    ze_event_handle_t bcs_mid_ev[2][kBcsMaxLanes] = {};
+    ze_event_handle_t bcs_done_ev[2][kBcsMaxLanes] = {};
+    sycl::event bcs_q_ev[kBcsEvRing][kBcsMaxLanes];
+    bool bcs_ready = false;
   } pf;
   std::vector<void *> mem;
 };

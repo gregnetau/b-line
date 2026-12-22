@@ -26,11 +26,14 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/qwen38/dense_hint.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include "model_internal.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
@@ -414,6 +417,180 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
 
 // Finish a chunk's two-card sum after both cards' split-mode kernels. add: the MoE's shared
 // term (MoeRowsScratch sy x sg).
+
+namespace {
+
+namespace esimd = sycl::ext::intel::esimd;
+inline constexpr size_t q38_bulk_i8_row_bytes(int n_act) { return static_cast<size_t>(n_act) + static_cast<size_t>(n_act / 32) * 2u; }
+
+struct Q38BulkArQuantK;
+struct Q38BulkArWaitK;
+template <bool ADD>
+struct Q38BulkArDeqSumK;
+
+sycl::event k_q38_bulk_ar_quant(sycl::queue &q, const float *part, int rows, int n_act, uint8_t *blob) {
+  const int ng = n_act / 256;
+  const size_t row_b = q38_bulk_i8_row_bytes(n_act);
+  const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(ng);
+  constexpr size_t kWg = 64;
+  const size_t global = ((total + kWg - 1) / kWg) * kWg;
+  return q.parallel_for<Q38BulkArQuantK>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t idx = it.get_global_id(0);
+    if (idx >= total) return;
+    const size_t row = idx / static_cast<size_t>(ng);
+    const int g = static_cast<int>(idx % static_cast<size_t>(ng));
+    const float *src = part + row * static_cast<size_t>(n_act) + static_cast<size_t>(g) * 256u;
+    uint8_t *rb = blob + row * row_b;
+    esimd::simd<uint8_t, 256> codes256;
+    esimd::simd<bf16, 8> scales_b;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      esimd::simd<float, 64> v64 = esimd::block_load<float, 64>(src + p * 64);
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+        const int b = p * 2 + sub;
+        const esimd::simd<float, 32> v = v64.template select<32, 1>(sub * 32);
+        const esimd::simd<float, 8> s8(esimd::hmax<float>(esimd::abs(v)) * (1.f / 127.f));
+        const esimd::simd<bf16, 8> sb = s8;
+        const esimd::simd<float, 8> sf = sb;
+        const float sc = sf[0] > 0.f ? static_cast<float>(sf[0]) : 1.f;
+        esimd::simd<float, 32> c = esimd::rnde<float, 32>(v * (1.f / sc));
+        c = esimd::min<float, 32>(esimd::max<float, 32>(c, esimd::simd<float, 32>(-127.f)), esimd::simd<float, 32>(127.f));
+        codes256.template select<32, 1>(b * 32) = esimd::convert<uint8_t>(esimd::convert<int>(c) + 127);
+        scales_b[b] = static_cast<bf16>(sc);
+      }
+    }
+    esimd::block_store<uint8_t, 256>(rb + static_cast<size_t>(g) * 256u, codes256);
+    esimd::block_store<bf16, 8>(reinterpret_cast<bf16 *>(rb + static_cast<size_t>(n_act) + static_cast<size_t>(g) * 16u), scales_b);
+  });
+}
+
+sycl::event k_q38_bulk_ar_wait(sycl::queue &q, uint32_t *flag, uint32_t expect, uint32_t *error) {
+  return q.single_task<Q38BulkArWaitK>([=]() {
+    if (*error != 0) return;
+    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system,
+                     sycl::access::address_space::global_space>
+        a(*flag);
+    uint64_t spins = 0;
+    while (a.load() != expect) {
+      if (++spins > (1ull << 26)) {
+        *error = 1u;
+        return;
+      }
+    }
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+  });
+}
+
+template <bool ADD>
+sycl::event k_q38_bulk_ar_deq_sum(sycl::queue &q, const uint8_t *own, const uint8_t *peer, int rows, int n_act,
+                                  bf16 *out, const float *add_p, const float *add_scale) {
+  const int ng = n_act / 256;
+  const size_t row_b = q38_bulk_i8_row_bytes(n_act);
+  const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(ng);
+  constexpr size_t kWg = 64;
+  const size_t global = ((total + kWg - 1) / kWg) * kWg;
+  constexpr auto kPeerUc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                             esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+  return q.parallel_for<Q38BulkArDeqSumK<ADD>>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t idx = it.get_global_id(0);
+    if (idx >= total) return;
+    const size_t row = idx / static_cast<size_t>(ng);
+    const int g = static_cast<int>(idx % static_cast<size_t>(ng));
+    const uint8_t *ro = own + row * row_b;
+    const uint8_t *rp = peer + row * row_b;
+    const esimd::simd<bf16, 8> so_b =
+        esimd::block_load<bf16, 8>(reinterpret_cast<const bf16 *>(ro + static_cast<size_t>(n_act) + static_cast<size_t>(g) * 16u));
+    const esimd::simd<bf16, 8> sp_b =
+        esimd::block_load<bf16, 8>(reinterpret_cast<const bf16 *>(rp + static_cast<size_t>(n_act) + static_cast<size_t>(g) * 16u), kPeerUc);
+    esimd::simd<uint8_t, 256> co256 = esimd::block_load<uint8_t, 256>(ro + static_cast<size_t>(g) * 256u);
+    esimd::simd<uint8_t, 256> cp256 = esimd::block_load<uint8_t, 256>(rp + static_cast<size_t>(g) * 256u, kPeerUc);
+    bf16 *dst = out + row * static_cast<size_t>(n_act) + static_cast<size_t>(g) * 256u;
+    const float sc_add = ADD ? add_scale[row] : 0.f;
+    const float *ap_base = ADD ? (add_p + row * static_cast<size_t>(n_act) + static_cast<size_t>(g) * 256u) : nullptr;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      esimd::simd<bf16, 128> ob128;
+#pragma unroll
+      for (int sub = 0; sub < 4; ++sub) {
+        const int b = half * 4 + sub;
+        const esimd::simd<uint8_t, 32> co = co256.template select<32, 1>(b * 32);
+        const esimd::simd<uint8_t, 32> cp = cp256.template select<32, 1>(b * 32);
+        const esimd::simd<float, 32> fo = esimd::convert<float>(esimd::convert<int>(co) - 127) * static_cast<float>(so_b[b]);
+        const esimd::simd<float, 32> fp = esimd::convert<float>(esimd::convert<int>(cp) - 127) * static_cast<float>(sp_b[b]);
+        esimd::simd<float, 32> sum = fo + fp;
+        if constexpr (ADD) {
+          const esimd::simd<float, 32> pv = esimd::block_load<float, 32>(ap_base + static_cast<size_t>(b) * 32u);
+          sum = pv * sc_add + sum;
+        }
+        ob128.template select<32, 1>(sub * 32) = esimd::simd<bf16, 32>(sum);
+      }
+      esimd::block_store<bf16, 128>(dst + static_cast<size_t>(half) * 128u, ob128);
+    }
+  });
+}
+
+}  // namespace
+
+void Model::pf_bcs_allreduce_tp2(const float *part0, const float *part1, bf16 *out0, bf16 *out1, int m,
+                                 const k::PairSplitAdd *add0, const k::PairSplitAdd *add1) {
+  const int H = cfg_.hidden;
+  if (m < 1 || m > opt_.prefill_chunk || (H % 256) != 0)
+    throw std::invalid_argument("qwen38 pf_bcs_allreduce_tp2: invalid rows or hidden size");
+  const float *srcs[2] = {part0, part1};
+  bf16 *dsts[2] = {out0, out1};
+  const k::PairSplitAdd *adds[2] = {add0, add1};
+  const size_t row_b = q38_bulk_i8_row_bytes(H);
+  const int L = (m >= 512) ? bcs_pf_lanes_ : 1;
+  const uint32_t use = bcs_pf_use_++;
+  const int par = static_cast<int>(use & 1u);
+  const int ring = static_cast<int>(use % static_cast<uint32_t>(Card::Pf::kBcsEvRing));
+  const uint32_t val = (use % 4094u) + 1u;
+  for (int t = 0; t < L; ++t) {
+    const int sr0 = (m * t) / L;
+    const int sm = (m * (t + 1)) / L - sr0;
+    if (sm <= 0) continue;
+    for (int c = 0; c < 2; ++c) {
+      Card &S = *cards_[static_cast<size_t>(c)];
+      Card &P = *cards_[static_cast<size_t>(c ^ 1)];
+      const size_t off = static_cast<size_t>(sr0) * row_b;
+      const size_t bytes = static_cast<size_t>(sm) * row_b;
+      if (use >= static_cast<uint32_t>(Card::Pf::kBcsEvRing)) S.pf.bcs_q_ev[ring][t].wait();
+      sycl::event eq = k_q38_bulk_ar_quant(fab_.compute(static_cast<size_t>(c)), srcs[c] + static_cast<size_t>(sr0) * H, sm, H,
+                                           S.pf.bcs_send[par] + off);
+      S.pf.bcs_q_ev[ring][t] = eq;
+      ze_event_handle_t ev_q = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(eq);
+      ze_event_handle_t mid = S.pf.bcs_mid_ev[par][t];
+      ze_event_handle_t done = S.pf.bcs_done_ev[par][t];
+      zeCommandListAppendMemoryCopy(S.pf.bcs_list, P.pf.bcs_recv[par] + off, S.pf.bcs_send[par] + off, bytes, mid, 1, &ev_q);
+      zeCommandListAppendMemoryCopy(S.pf.bcs_list, P.pf.bcs_flags + static_cast<size_t>(par * Card::Pf::kBcsMaxLanes + t) * 4u,
+                                    S.pf.bcs_tab + static_cast<size_t>(val) * 4u, 16, done, 1, &mid);
+      zeCommandListAppendBarrier(S.pf.bcs_list, nullptr, 1, &done);
+      zeCommandListAppendEventReset(S.pf.bcs_list, mid);
+      zeCommandListAppendEventReset(S.pf.bcs_list, done);
+    }
+  }
+  for (int t = 0; t < L; ++t) {
+    const int sr0 = (m * t) / L;
+    const int sm = (m * (t + 1)) / L - sr0;
+    if (sm <= 0) continue;
+    for (int c = 0; c < 2; ++c) {
+      Card &S = *cards_[static_cast<size_t>(c)];
+      auto &q = fab_.compute(static_cast<size_t>(c));
+      const size_t off = static_cast<size_t>(sr0) * row_b;
+      k_q38_bulk_ar_wait(q, S.pf.bcs_flags + static_cast<size_t>(par * Card::Pf::kBcsMaxLanes + t) * 4u, val, S.pw.error);
+      if (adds[c]) {
+        k_q38_bulk_ar_deq_sum<true>(q, S.pf.bcs_send[par] + off, S.pf.bcs_recv[par] + off, sm, H,
+                                    dsts[c] + static_cast<size_t>(sr0) * H,
+                                    adds[c]->p + static_cast<size_t>(sr0) * H, adds[c]->scale + sr0);
+      } else {
+        k_q38_bulk_ar_deq_sum<false>(q, S.pf.bcs_send[par] + off, S.pf.bcs_recv[par] + off, sm, H,
+                                     dsts[c] + static_cast<size_t>(sr0) * H, nullptr, nullptr);
+      }
+    }
+  }
+}
+
 template <class PartOf, class OutOf>
 // sent: the cards' copies already sent (pair_split_send by the producer: their events).
 void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent) {
@@ -485,12 +662,30 @@ void Model::pf_split_wait() {
   R.pend_rec = -1;
 }
 
+namespace {
+constexpr int kPfHcPartIgpu = 512;  // pf_mix_rows: the HC row part on an integrated GPU
+}  // namespace
+
 void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *out) {
   PfRun &R = *pf_run_;
   auto &q = fab_.compute(c);
   Card &K = *cards_[static_cast<size_t>(c)];
   k::HcState &st = R.cs[static_cast<size_t>(c)];
   if (!R.pend_seq || !block) {
+    // The mixer in row parts (hc_mixer_rows_part: parts == one call, bit for bit), so each part's normed rows are still in cache
+    // when its down GEMM reads them. Default: 512-row parts on an integrated GPU (Arc B390: the chunk's HC 368 -> 280 ms per 4,096
+    // rows, the 2,048-row down GEMM read its 32 MiB of normed rows back from memory at 5.5 TF/s), one call elsewhere.
+    // XEN_PF_HC_PART=N overrides (0 = one call).
+    static const int hc_part = [this] {
+      const char *v = util::env_value("XEN_PF_HC_PART");
+      if (v) return std::max(0, std::atoi(v));
+      return card_integrated(fab_.ze_device(0)) ? kPfHcPartIgpu : 0;
+    }();
+    if (hc_part > 0 && R.m > hc_part) {
+      for (int r0 = 0; r0 < R.m; r0 += hc_part) k::hc_mixer_rows_part(q, hs_.shape, r0, std::min(R.m, r0 + hc_part), st, block, w, K.pf.hc, out);
+      k::hc_mixer_rows_flip(st, w);
+      return;
+    }
     k::hc_mixer_rows(q, hs_.shape, R.m, st, block, w, K.pf.hc, out);
     return;
   }
@@ -897,6 +1092,7 @@ void Model::pf_group_attention(int lane, int layer) {
         rs.pos = opt_.gdn_scan ? static_cast<int>(mb.pos) : -1;
         k::GdnRowsScratch ms = sc;
         ms.yq += rel * ldy;  // the member's rows of the group's qkvz
+        if (ms.yq16) ms.yq16 += rel * ldy;
         ms.y += rel * VW;    // and of the gated rows the group's out stage reads
         if (R.gdn_owner) {   // the member's rows of the owners' a | b dots (stride nc_ * abn)
           ms.ab_in = K.pf.gx_ab + (static_cast<size_t>(mb.r0) * nc_ + static_cast<size_t>(c)) * abn;
@@ -1271,7 +1467,8 @@ void Model::pf_layers(int count) {
   // rows first and send them on the card's side queue, so the copy runs beside their own rows (and the shared expert);
   // pf_split_sum finishes. TP1 has no two-card sum (no split, no sends); TP4 splits as TP2 (each card owns a quarter of
   // the rows; the thresholds are TP2's).
-  const bool split = nc_ > 1 && m >= kPfSplitMinRows, send_ok = nc_ > 1 && m >= k::kPairSplitSendMinRows;
+  const bool use_bcs = bcs_pf_on_ && nc_ == 2 && m >= 256 && m <= opt_.prefill_chunk && (H % 256 == 0) && cards_[0]->pf.bcs_ready && cards_[1]->pf.bcs_ready && !pf_eprof() && !pf_sprof();
+  const bool split = nc_ > 1 && m >= kPfSplitMinRows, send_ok = !use_bcs && nc_ > 1 && m >= k::kPairSplitSendMinRows;
   // XEN_PF_SHARED_OWN (two cards; not with a calibration that reads every row's shared term)
   const bool shared_own = pf_shared_own_rows(pfx_, nc_, send_ok, false, calib_cap_ != nullptr || calib_hook_ != nullptr);
   if (shared_own && R.l == 0) ++pfx_stats_.shared_own_calls;
@@ -1348,7 +1545,8 @@ void Model::pf_layers(int count) {
         gsc.trace = stage_trace(fab_, c, R.gdn_trace);
         sent[c] = k::gdn_rows(fab_.compute(c), gs_.shape_of(c), m, K.pf.xa, gs_.w[c][l], rs, gsc, wire_of(pw), pf_pair_parity_, K.pf.ya).send;
       }
-      if (split) pf_split_sum([&](Card &K) { return K.pf.gdn.partial; }, [&](Card &K) { return K.pf.ya; }, false, 0, send_ok ? sent : nullptr);
+      if (use_bcs) pf_bcs_allreduce_tp2(cards_[0]->pf.gdn.partial, cards_[1]->pf.gdn.partial, cards_[0]->pf.ya, cards_[1]->pf.ya, m);
+      else if (split) pf_split_sum([&](Card &K) { return K.pf.gdn.partial; }, [&](Card &K) { return K.pf.ya; }, false, 0, send_ok ? sent : nullptr);
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
       pf_pair_parity_ ^= 1;
     } else {
@@ -1369,7 +1567,8 @@ void Model::pf_layers(int count) {
         sent[c] = k::qsa_rows(fab_.compute(c), qsh, m, K.pf.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, K.pf.words, k::kSegRec, pos0, K.qsc,
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;
       }
-      if (split) pf_split_sum([&](Card &K) { return K.pf.qsa.partial; }, [&](Card &K) { return K.pf.ya; }, false, 1, send_ok ? sent : nullptr);
+      if (use_bcs) pf_bcs_allreduce_tp2(cards_[0]->pf.qsa.partial, cards_[1]->pf.qsa.partial, cards_[0]->pf.ya, cards_[1]->pf.ya, m);
+      else if (split) pf_split_sum([&](Card &K) { return K.pf.qsa.partial; }, [&](Card &K) { return K.pf.ya; }, false, 1, send_ok ? sent : nullptr);
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
       pf_pair_parity_ ^= 1;
       pf_kv_parity_ ^= 1;
@@ -1418,7 +1617,11 @@ void Model::pf_layers(int count) {
         if (prof || pf_dprof()) (c == 0 ? R.moe_ev : R.moe_ev1).push_back(me);
         sent[c] = me.send;
       }
-      if (split) pf_split_sum([&](Card &K) { return K.pf.moe.part; }, [&](Card &K) { return K.pf.ym; }, true, 2, send_ok ? sent : nullptr);
+      if (use_bcs) {
+        const k::PairSplitAdd a0{cards_[0]->pf.moe.sy, cards_[0]->pf.moe.sg};
+        const k::PairSplitAdd a1{cards_[1]->pf.moe.sy, cards_[1]->pf.moe.sg};
+        pf_bcs_allreduce_tp2(cards_[0]->pf.moe.part, cards_[1]->pf.moe.part, cards_[0]->pf.ym, cards_[1]->pf.ym, m, &a0, &a1);
+      } else if (split) pf_split_sum([&](Card &K) { return K.pf.moe.part; }, [&](Card &K) { return K.pf.ym; }, true, 2, send_ok ? sent : nullptr);
       if (R.fetch) pf_fetch_some(l + 1 < l_end ? pf_fetch_gap(l + 1, 1) : 0, -1, fetch_last);
       pf_moe_parity_ ^= 1;
       // the routing (card 0's; both cards route the same rows identically)

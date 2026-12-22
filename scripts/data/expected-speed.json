@@ -4,123 +4,325 @@
   "how_to_read": "The speeds scripts/install.sh shows next to each model it can install (scripts/bline-recommend.py). Every row is a MEASURED figure quoted from the document its cites name (tests/install/test-recommend.py re-finds every cite and every tok/s number in them); a model, card count or card type with no row here is shown as 'not measured', never estimated. one_user: one request at a time (decode); many_users: all requests together, where measured. card: b70 / b65 / b60 (Arc Pro, 32 / 32 / 24 GB), small12 / small16 (the --small-cards classes). who: who measured it. Rows for one model and card count but several card types are separate on purpose: the speed changes with the card.",
   "rows": [
     {
-      "model": "qwen4-35b-a3b-int4", "cards_per_copy": 2, "card": "b70",
-      "one_user": "439-443 tok/s", "many_users": "1,122 tok/s at 16 users",
-      "who": "B-Line", "source": "README.md, the 2-card column of the first table",
-      "cites": [{"file": "README.md", "text": "439-443 tok/s"}, {"file": "README.md", "text": "1,122 tok/s"}]
+      "model": "qwen4-35b-a3b-int4",
+      "cards_per_copy": 2,
+      "card": "b70",
+      "one_user": "439-443 tok/s",
+      "many_users": "1,122 tok/s at 16 users",
+      "who": "B-Line",
+      "source": "README.md, the 2-card column of the first table",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "439-443 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "1,122 tok/s"
+        }
+      ]
     },
     {
-      "model": "qwen4-35b-a3b-int4", "cards_per_copy": 1, "card": "b70",
-      "one_user": "322-334 tok/s", "many_users": "773 tok/s at 16 users",
-      "who": "B-Line", "source": "README.md, the 1-card column of the first table and its chart",
-      "cites": [{"file": "README.md", "text": "334 tok/s"}, {"file": "README.md", "text": "322 tok/s median for 1 user on 1 card"}, {"file": "README.md", "text": "773 tok/s"}]
+      "model": "qwen4-35b-a3b-int4",
+      "cards_per_copy": 1,
+      "card": "b70",
+      "one_user": "322-334 tok/s",
+      "many_users": "773 tok/s at 16 users",
+      "who": "B-Line",
+      "source": "README.md, the 1-card column of the first table and its chart",
+      "cites": [
+        {
+          "file": "README.md",
+          "text": "334 tok/s"
+        },
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "322 tok/s median for 1 user on 1 card"
+        },
+        {
+          "file": "README.md",
+          "text": "773 tok/s"
+        }
+      ]
     },
     {
-      "model": "qwen4-35b-a3b-int8", "cards_per_copy": 2, "card": "b70",
-      "one_user": "364 tok/s", "many_users": "801 tok/s at 16 users",
-      "who": "B-Line (a shared host)", "source": "README.md, the 8-bit table",
-      "cites": [{"file": "README.md", "text": "| 1 user | 424 tok/s | 364 tok/s |"}, {"file": "README.md", "text": "| 16 users at once, total | 839 tok/s | 801 tok/s |"}]
+      "model": "qwen4-35b-a3b-int8",
+      "cards_per_copy": 2,
+      "card": "b70",
+      "one_user": "364 tok/s",
+      "many_users": "801 tok/s at 16 users",
+      "who": "B-Line (a shared host)",
+      "source": "README.md, the 8-bit table",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| 1 user | 424 tok/s | 364 tok/s |"
+        },
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| 16 users at once, total | 839 tok/s | 801 tok/s |"
+        }
+      ]
     },
     {
-      "model": "qwen4-35b-a3b-int8", "cards_per_copy": 1, "card": "b70",
-      "one_user": "152 tok/s", "many_users": "171 tok/s at 16 users",
-      "who": "B-Line", "source": "README.md, the 8-bit section",
-      "cites": [{"file": "README.md", "text": "one card works at about 152 tok/s for one user (186 tok/s together for 4 users, 171 for 16"}]
+      "model": "qwen4-35b-a3b-int8",
+      "cards_per_copy": 1,
+      "card": "b70",
+      "one_user": "152 tok/s",
+      "many_users": "171 tok/s at 16 users",
+      "who": "B-Line",
+      "source": "README.md, the 8-bit section",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "one card works at about 152 tok/s for one user (186 tok/s together for 4 users, 171 for 16"
+        }
+      ]
     },
     {
-      "model": "qwen4-35b-a3b-int4", "cards_per_copy": 2, "card": "b65",
-      "one_user": "328-373 tok/s", "many_users": "931 tok/s at 16 users",
-      "who": "testers (issues #2 and #11)", "source": "README.md tester table (#2); docs/b70-cookbook.md (#11)",
-      "cites": [{"file": "README.md", "text": "| 328 (172 with the drafter off); one card 263 (130 with the drafter off) | 931 |"},
-                {"file": "docs/b70-cookbook.md", "text": "373 tok/s for one user on the benchmark mix"},
-                {"file": "docs/b70-cookbook.md", "text": "**931 tok/s total**"}]
+      "model": "qwen4-35b-a3b-int4",
+      "cards_per_copy": 2,
+      "card": "b65",
+      "one_user": "328-373 tok/s",
+      "many_users": "931 tok/s at 16 users",
+      "who": "testers (issues #2 and #11)",
+      "source": "README.md tester table (#2); docs/b70-cookbook.md (#11)",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| 328 (172 with the drafter off); one card 263 (130 with the drafter off) | 931 |"
+        },
+        {
+          "file": "docs/b70-cookbook.md",
+          "text": "373 tok/s for one user on the benchmark mix"
+        },
+        {
+          "file": "docs/b70-cookbook.md",
+          "text": "**931 tok/s total**"
+        }
+      ]
     },
     {
-      "model": "qwen4-35b-a3b-int4", "cards_per_copy": 1, "card": "b65",
-      "one_user": "263 tok/s", "many_users": null,
-      "who": "tester (issue #2)", "source": "README.md tester table (#2)",
-      "cites": [{"file": "README.md", "text": "| 328 (172 with the drafter off); one card 263 (130 with the drafter off) | 931 |"}]
+      "model": "qwen4-35b-a3b-int4",
+      "cards_per_copy": 1,
+      "card": "b65",
+      "one_user": "263 tok/s",
+      "many_users": null,
+      "who": "tester (issue #2)",
+      "source": "README.md tester table (#2)",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| 328 (172 with the drafter off); one card 263 (130 with the drafter off) | 931 |"
+        }
+      ]
     },
     {
-      "model": "qwen4-35b-a3b-int4", "cards_per_copy": 2, "card": "b60",
-      "one_user": "332 tok/s", "many_users": null,
-      "who": "tester (issue #4, one slot)", "source": "README.md tester table (#4)",
-      "cites": [{"file": "README.md", "text": "| 332 (agent mix 319) |"}]
+      "model": "qwen4-35b-a3b-int4",
+      "cards_per_copy": 2,
+      "card": "b60",
+      "one_user": "332 tok/s",
+      "many_users": null,
+      "who": "tester (issue #4, one slot)",
+      "source": "README.md tester table (#4)",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| 332 (agent mix 319) |"
+        }
+      ]
     },
     {
-      "model": "qwen4-35b-a3b-int4", "cards_per_copy": 1, "card": "b60",
-      "one_user": "201-264 tok/s", "many_users": "273 tok/s at 16 users",
-      "who": "testers (r/IntelArc; issue #6 on xenithium-bench quick)", "source": "README.md tester table; docs/b70-cookbook.md (#6, ufaf0052)",
-      "cites": [{"file": "README.md", "text": "| 201 | 273 | 3,164 at 64K | r/IntelArc |"},
-                {"file": "docs/b70-cookbook.md", "text": "| A2 326ce187 | 248 |"},
-                {"file": "docs/b70-cookbook.md", "text": "| C2 rc7.1 | 264 |"}]
+      "model": "qwen4-35b-a3b-int4",
+      "cards_per_copy": 1,
+      "card": "b60",
+      "one_user": "201-264 tok/s",
+      "many_users": "273 tok/s at 16 users",
+      "who": "testers (r/IntelArc; issue #6 on xenithium-bench quick)",
+      "source": "README.md tester table; docs/b70-cookbook.md (#6, ufaf0052)",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| 201 | 273 | 3,164 at 64K | r/IntelArc |"
+        },
+        {
+          "file": "docs/b70-cookbook.md",
+          "text": "| A2 326ce187 | 248 |"
+        },
+        {
+          "file": "docs/b70-cookbook.md",
+          "text": "| C2 rc7.1 | 264 |"
+        }
+      ]
     },
     {
-      "model": "qwen4-35b-a3b-int4", "cards_per_copy": 1, "card": "small16",
-      "one_user": "152-270 tok/s", "many_users": null,
-      "who": "B-Line, on a B70 capped to 16 GB (not a native card)", "source": "README.md, 12 GB and 16 GB cards",
-      "cites": [{"file": "README.md", "text": "16 GB class 152-270 tok/s for one user depending on the text (210 on a mixed benchmark"}]
+      "model": "qwen4-35b-a3b-int4",
+      "cards_per_copy": 1,
+      "card": "small16",
+      "one_user": "152-270 tok/s",
+      "many_users": null,
+      "who": "B-Line, on a B70 capped to 16 GB (not a native card)",
+      "source": "README.md, 12 GB and 16 GB cards",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "16 GB class 152-270 tok/s for one user depending on the text (210 on a mixed benchmark"
+        }
+      ]
     },
     {
-      "model": "qwen4-35b-a3b-int4", "cards_per_copy": 1, "card": "small12",
-      "one_user": "101-159 tok/s", "many_users": null,
-      "who": "B-Line, on a B70 capped to 12 GB (not a native card)", "source": "README.md, 12 GB and 16 GB cards",
-      "cites": [{"file": "README.md", "text": "12 GB class 101-159 tok/s (137 mixed"}]
+      "model": "qwen4-35b-a3b-int4",
+      "cards_per_copy": 1,
+      "card": "small12",
+      "one_user": "101-159 tok/s",
+      "many_users": null,
+      "who": "B-Line, on a B70 capped to 12 GB (not a native card)",
+      "source": "README.md, 12 GB and 16 GB cards",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "12 GB class 101-159 tok/s (137 mixed"
+        }
+      ]
     },
     {
-      "model": "qwen38-flash-next-w4a16", "cards_per_copy": 4, "card": "b70",
-      "one_user": "~250 tok/s", "many_users": "746 tok/s at 16 users",
-      "who": "B-Line (one PCIe root complex, normal answers, a busy box)", "source": "README.md, Qwen3.8-Flash-Next on 4 cards",
-      "cites": [{"file": "README.md", "text": "~250 tok/s for 1 user on normal answers (311 on pure writing) / 746 tok/s for 16 users together"}]
+      "model": "qwen38-flash-next-w4a16",
+      "cards_per_copy": 4,
+      "card": "b70",
+      "one_user": "~250 tok/s",
+      "many_users": "746 tok/s at 16 users",
+      "who": "B-Line (one PCIe root complex, normal answers, a busy box)",
+      "source": "README.md, Qwen3.8-Flash-Next on 4 cards",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "~250 tok/s for 1 user on normal answers (311 on pure writing) / 746 tok/s for 16 users together"
+        }
+      ]
     },
     {
-      "model": "qwen38-flash-next-w4a16", "cards_per_copy": 2, "card": "b70",
-      "one_user": "140 tok/s", "many_users": "204 tok/s at 16 users",
-      "who": "tester (issue #16, rc3)", "source": "docs/b70-cookbook.md (#16)",
-      "cites": [{"file": "docs/b70-cookbook.md", "text": "140 tok/s per request (125 total)"},
-                {"file": "docs/b70-cookbook.md", "text": "| Total at 1 / 4 / 8 / 16 clients | 125 / 162 / 215 / 204 tok/s |"}]
+      "model": "qwen38-flash-next-w4a16",
+      "cards_per_copy": 2,
+      "card": "b70",
+      "one_user": "140 tok/s",
+      "many_users": "204 tok/s at 16 users",
+      "who": "tester (issue #16, rc3)",
+      "source": "docs/b70-cookbook.md (#16)",
+      "cites": [
+        {
+          "file": "docs/b70-cookbook.md",
+          "text": "140 tok/s per request (125 total)"
+        },
+        {
+          "file": "docs/b70-cookbook.md",
+          "text": "| Total at 1 / 4 / 8 / 16 clients | 125 / 162 / 215 / 204 tok/s |"
+        }
+      ]
     },
     {
-      "model": "flint-int4", "cards_per_copy": 2, "card": "b70",
-      "one_user": "502 tok/s", "many_users": null,
-      "who": "upstream's table (4x B70, 220 W per card)", "source": "README.md, Results by GPU Configuration",
-      "cites": [{"file": "README.md", "text": "| **Recursive Flint INT4** | `DFlash 2` | 8 | **502** |"}]
+      "model": "flint-int4",
+      "cards_per_copy": 2,
+      "card": "b70",
+      "one_user": "502 tok/s",
+      "many_users": null,
+      "who": "upstream's table (4x B70, 220 W per card)",
+      "source": "README.md, Results by GPU Configuration",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| **Recursive Flint INT4** | `DFlash 2` | 8 | **502** |"
+        }
+      ]
     },
     {
-      "model": "flint-int4", "cards_per_copy": 1, "card": "b70",
-      "one_user": "334 tok/s", "many_users": null,
-      "who": "upstream's table (4x B70, 220 W per card)", "source": "README.md, Results by GPU Configuration",
-      "cites": [{"file": "README.md", "text": "| **Recursive Flint INT4** | `DFlash 2` | 8 | **334** |"}]
+      "model": "flint-int4",
+      "cards_per_copy": 1,
+      "card": "b70",
+      "one_user": "334 tok/s",
+      "many_users": null,
+      "who": "upstream's table (4x B70, 220 W per card)",
+      "source": "README.md, Results by GPU Configuration",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| **Recursive Flint INT4** | `DFlash 2` | 8 | **334** |"
+        }
+      ]
     },
     {
-      "model": "qwen38-27b-autoround", "cards_per_copy": 2, "card": "b70",
-      "one_user": "273 tok/s", "many_users": null,
-      "who": "upstream's table (4x B70, 220 W per card)", "source": "README.md, Results by GPU Configuration",
-      "cites": [{"file": "README.md", "text": "| **Qwen3.8-27B AutoRound** | `DSpine b16` | 16 | **273** |"}]
+      "model": "qwen38-27b-autoround",
+      "cards_per_copy": 2,
+      "card": "b70",
+      "one_user": "273 tok/s",
+      "many_users": null,
+      "who": "upstream's table (4x B70, 220 W per card)",
+      "source": "README.md, Results by GPU Configuration",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| **Qwen3.8-27B AutoRound** | `DSpine b16` | 16 | **273** |"
+        }
+      ]
     },
     {
-      "model": "qwen38-27b-autoround", "cards_per_copy": 1, "card": "b70",
-      "one_user": "155 tok/s", "many_users": null,
-      "who": "upstream's table (4x B70, 220 W per card)", "source": "README.md, Results by GPU Configuration",
-      "cites": [{"file": "README.md", "text": "| **Qwen3.8-27B AutoRound** | `DSpine b16` | 8 | **155** |"}]
+      "model": "qwen38-27b-autoround",
+      "cards_per_copy": 1,
+      "card": "b70",
+      "one_user": "155 tok/s",
+      "many_users": null,
+      "who": "upstream's table (4x B70, 220 W per card)",
+      "source": "README.md, Results by GPU Configuration",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| **Qwen3.8-27B AutoRound** | `DSpine b16` | 8 | **155** |"
+        }
+      ]
     },
     {
-      "model": "qwen38-27b-swift15", "cards_per_copy": 2, "card": "b70",
-      "one_user": "272 tok/s", "many_users": null,
-      "who": "upstream's table (4x B70, 220 W per card)", "source": "README.md, Results by GPU Configuration",
-      "cites": [{"file": "README.md", "text": "| **Qwen3.8-27B Swift-1.5** | `DSpine b16` | 16 | **272** |"}]
+      "model": "qwen38-27b-swift15",
+      "cards_per_copy": 2,
+      "card": "b70",
+      "one_user": "272 tok/s",
+      "many_users": null,
+      "who": "upstream's table (4x B70, 220 W per card)",
+      "source": "README.md, Results by GPU Configuration",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| **Qwen3.8-27B Swift-1.5** | `DSpine b16` | 16 | **272** |"
+        }
+      ]
     },
     {
-      "model": "qwen38-27b-swift15", "cards_per_copy": 1, "card": "b70",
-      "one_user": "94 tok/s", "many_users": null,
-      "who": "upstream's table (4x B70, 220 W per card; no drafter)", "source": "README.md, Results by GPU Configuration",
-      "cites": [{"file": "README.md", "text": "| **Qwen3.8-27B Swift-1.5** | *None (Plain)* | 8 | **94** |"}]
+      "model": "qwen38-27b-swift15",
+      "cards_per_copy": 1,
+      "card": "b70",
+      "one_user": "94 tok/s",
+      "many_users": null,
+      "who": "upstream's table (4x B70, 220 W per card; no drafter)",
+      "source": "README.md, Results by GPU Configuration",
+      "cites": [
+        {
+          "file": "docs/upstream-reference.md",
+          "text": "| **Qwen3.8-27B Swift-1.5** | *None (Plain)* | 8 | **94** |"
+        }
+      ]
     },
     {
-      "model": "swift15-27b-int4-baked", "cards_per_copy": 2, "card": "b60",
-      "one_user": "140 tok/s", "many_users": "379 tok/s at 6 users",
-      "who": "as documented (two B60s, trained QSA bank)", "source": "docs/trained-k8v4-qsa.md",
-      "cites": [{"file": "docs/trained-k8v4-qsa.md", "text": "1 / 2 / 4 / 6 streams at 140 / 211 / 316 / 379 tok/s total"}]
+      "model": "swift15-27b-int4-baked",
+      "cards_per_copy": 2,
+      "card": "b60",
+      "one_user": "140 tok/s",
+      "many_users": "379 tok/s at 6 users",
+      "who": "as documented (two B60s, trained QSA bank)",
+      "source": "docs/trained-k8v4-qsa.md",
+      "cites": [
+        {
+          "file": "docs/trained-k8v4-qsa.md",
+          "text": "1 / 2 / 4 / 6 streams at 140 / 211 / 316 / 379 tok/s total"
+        }
+      ]
     }
   ]
 }

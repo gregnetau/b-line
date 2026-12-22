@@ -22,17 +22,29 @@ inline bool supported_pair(std::string_view a, std::string_view b, int blocks) {
   return ((blocks == 10 || blocks == 12) && (b60 || b70)) || (blocks == 14 && b70);
 }
 
-// One context ceiling for the planner, the server options and the runtime. Above 32,768 only a pair of
-// B70s has been run (lookups at 65,024, 130,560 and 250,000 tokens). Use --plan to see what fits.
-inline constexpr int64_t kMaxContext = 262144;
+// One context ceiling for the planner, the server options and the runtime (up to 1M tokens with --kv int4).
+inline constexpr int64_t kMaxContext = 1048576;
+inline constexpr int kMaxSlots = 8;
+// Max verify/decode rows handled on-device by GpuSampler / TpGpuSampler (covers DBlaze-2 depth 1..15 / --drafter-tree-wide 11..15).
+inline constexpr int kGpuSampleMaxRows = 16;
 inline constexpr bool context_supported(int64_t context, int64_t least = 1) {
   return context >= least && context <= kMaxContext;
 }
 
-// One MQA row per attention block, including the separate FP16 sparse index.
-// Packed keys use one FP32 scale, values use eight BF16 scales.
+enum class KvMode : int { fp16 = 0, int8_v4 = 1, int4 = 2 };
+
+// One MQA row per attention block, including the separate sparse index:
+// - fp16:    128*2 FP16 index + 2*256*2 FP16 K/V = 1280 B/tok/layer (10.03 GiB @ 1M w/ GDP)
+// - int8_v4: 128*2 FP16 index + (256+4) INT8 K + (128+16) INT4 V = 660 B/tok/layer (5.19 GiB @ 1M w/ GDP)
+// - int4:    (128+4) FP8 E4M3 scaled index + (128+8) rotated G64 INT4 K + (128+8) rotated G64 INT4 V
+//            = 404 B/tok/layer (3.19 GiB @ 1M, 0.42 GiB @ 128K w/ 30.19 MiB GDP)
+inline constexpr int64_t cache_bytes(KvMode mode) {
+  if (mode == KvMode::int4)
+    return (128 + 4) + (128 + 4 * 2) + (128 + 4 * 2);
+  return 128 * 2 + (mode == KvMode::int8_v4 ? 256 + 4 + 128 + 8 * 2 : 2 * 256 * 2);
+}
 inline constexpr int64_t cache_bytes(bool v4) {
-  return 128 * 2 + (v4 ? 256 + 4 + 128 + 8 * 2 : 2 * 256 * 2);
+  return cache_bytes(v4 ? KvMode::int8_v4 : KvMode::fp16);
 }
 
 // USM workspaces, excluding model weights, GDP state and the KV/index cache.
@@ -43,7 +55,8 @@ inline constexpr int64_t device_scratch(int card, int64_t context, int attention
   const bool shared = rows > kPrefillRows;
   const int64_t gdp = rows * (16896 + 24 + 72 + 2 * 1536) * 4;
   const int64_t att = rows * (2 * 4096 + 2 * 256 + 128 + 3072 + 512 + 4 + 2049) * 4;
-  const int64_t sparse = (rows < 128 ? rows : 128) * (16 * 16 * 258 + context) * 4;
+  const int64_t tile_cap = context > 262144 ? 32 : 128;
+  const int64_t sparse = (rows < tile_cap ? rows : tile_cap) * (16 * 16 * 258 + context) * 4;
   const int64_t experts = rows * 10 * (4096 * 6 + 768 * 4) + (1 + rows * 10 * 4) * 4;
   const int64_t moe = rows * (2 * 3072 + 2 * 768 + 4096 + 512 + 2 * 10) * 4;
   const int64_t projection = rows * 12288 * 2;

@@ -30,6 +30,18 @@ inline esimd::simd<uint8_t, kW4BlockBytes> load_block(const uint8_t *wp) SYCL_ES
   return raw;
 }
 
+inline esimd::simd<uint8_t, kW4BlockBytes> load_block_stream(const uint8_t *wp) SYCL_ESIMD_FUNCTION {
+  constexpr auto kPastL2 = esimd::properties{
+      esimd::cache_hint_L1<esimd::cache_hint::cached>,
+      esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+      esimd::alignment<16>,
+  };
+  esimd::simd<uint8_t, kW4BlockBytes> raw;
+  raw.template select<512, 1>(0) = esimd::block_load<uint8_t, 512>(wp, kPastL2);
+  raw.template select<512, 1>(512) = esimd::block_load<uint8_t, 512>(wp + 512, kPastL2);
+  return raw;
+}
+
 // Call j's B operand (q - 8 as bf16, VNNI): what group_dot widens per call (for callers that share it
 // between several DPAS chains).
 inline esimd::simd<bf16, 2 * kCallBytes> call_codes(esimd::simd<uint8_t, kW4BlockBytes> raw, int j) SYCL_ESIMD_FUNCTION {

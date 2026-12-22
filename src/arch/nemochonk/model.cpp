@@ -2,8 +2,13 @@
 // NemoChonk Nano Preview, fixed text checkpoint. One sequence, two cards with
 // contiguous layer ownership. No CPU attention, hidden host experts or P2P requirement.
 #include "xenithium/arch/nemochonk/model.hpp"
+#include "tp_model.hpp"
+#include "xenithium/arch/nemochonk/vision.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/model/kv_spill.hpp"
+#include <deque>
+#include <unordered_map>
 #include "layer.hpp"
 #include "selection.hpp"
 #include "placement.hpp"
@@ -11,6 +16,7 @@
 #include "mtp_experts.hpp"
 #include "gdp.hpp"
 #include "attention.hpp"
+#include "gpu_sample.hpp"
 #include "host.hpp"
 #include "host_worker.hpp"
 #include "staging.hpp"
@@ -61,7 +67,8 @@ float draft_margin() {
 
 void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, Winner *winners,
                bool runner_up) {
-  ensure(cols > 0 && cols <= vocab_size && cols % 256 == 0 && rows >= 1 && rows <= 4, "invalid pick shape");
+  ensure(cols > 0 && cols <= vocab_size && cols % 256 == 0 && rows >= 1 && rows <= arch::nemochonk::kMaxSlots,
+         "invalid pick shape");
   const int groups = cols / 256;
   auto first = l.q.parallel_for(sycl::nd_range<1>(rows * cols, 256), [=](sycl::nd_item<1> it) {
     const int i = it.get_global_id(0);
@@ -232,7 +239,7 @@ void load_tensor(Layer &l, const Spec &s, const uint8_t *base) {
     }
   } else {
     t.data = l.alloc<uint8_t>(s.bytes);
-    l.q.memcpy(t.data, base + s.offset, s.bytes);
+    l.q.memcpy(t.data, base + s.offset, s.bytes).wait_and_throw();
   }
   l.tensors.emplace(s.key, t);
 }
@@ -466,9 +473,9 @@ struct Block {
   const bool fuse_streams = enabled("XEN_NEMO_FUSE_STREAMS");
   bool moe = false, ff = false;
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
-        bool device_draft = false, bool v4 = false, const std::vector<int> &resident = {},
-        sycl::queue *other = nullptr, StageScratch *pool = nullptr, StageScratch *peer_pool = nullptr,
-        ExpertStage *stage = nullptr)
+        bool device_draft = false, arch::nemochonk::KvMode kv = arch::nemochonk::KvMode::fp16,
+        const std::vector<int> &resident = {}, sycl::queue *other = nullptr, StageScratch *pool = nullptr,
+        StageScratch *peer_pool = nullptr, ExpertStage *stage = nullptr, int slots = 1)
       : l(q, i, ctx, pool) {
     if (const char *flag = std::getenv("XEN_NEMO_ROUTER_ROWS")) {
       if (std::string_view(flag) == "1")
@@ -513,9 +520,9 @@ struct Block {
     }
     q.wait_and_throw();
     if (l.tensors.contains("ssm_a.weight"))
-      gdp = std::make_unique<Gdp>(l);
+      gdp = std::make_unique<Gdp>(l, slots);
     else
-      att = std::make_unique<Attention>(l, v4);
+      att = std::make_unique<Attention>(l, kv, slots);
     x = l.work<float>(Slot::block_x, l.capacity * dim);
     y = l.work<float>(Slot::block_y, l.capacity * dim);
     ff = l.tensors.contains("ffn_norm.weight");
@@ -580,6 +587,12 @@ struct Block {
     else
       att->reset(l);
   }
+  void reset(int slot) {
+    if (gdp)
+      gdp->reset(l, slot);
+    else
+      att->reset(l, slot);
+  }
   void router(int rows) {
     l.mv("ffn_gate_inp.weight", skip, logits, rows);
     l.record(route(l, logits, ids, weights, rows), "route");
@@ -619,7 +632,7 @@ struct Block {
       }));
     }
   }
-  void forward(float *streams, int pos, int rows, Phase *profile, bool verify = false) {
+  void forward(float *streams, int slot, int pos, int rows, Phase *profile, bool verify = false) {
     // Start the host expert readback before scheduling attention.
     HostRequest request;
     std::optional<sycl::event> expert_done;
@@ -643,9 +656,9 @@ struct Block {
     }
     read_streams(l, streams, "hc_attn_read.weight", "attn_norm.weight", x, rows);
     if (gdp)
-      gdp->step(l, x, y, pos, rows, verify);
+      gdp->step(l, x, y, slot, pos, rows, verify);
     else
-      att->step(l, x, y, pos, rows);
+      att->step(l, x, y, slot, pos, rows);
     if (ff && fuse_streams) {
       write_streams<true>(l, streams, "hc_attn_mix.weight", "hc_attn_write.weight", y, rows,
                           l.param("hc_ffn_read.weight"), x);
@@ -658,6 +671,43 @@ struct Block {
     }
     feed(rows, profile, request, expert_done);
     write_streams(l, streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", y, rows);
+  }
+  void forward_batch(float *streams, const int *slots, const int *positions, int n_seqs, Phase *profile) {
+    if (n_seqs == 1) {
+      forward(streams, slots[0], positions[0], 1, profile, false);
+      return;
+    }
+    HostRequest request;
+    std::optional<sycl::event> expert_done;
+    if (moe) {
+      read_streams(l, streams, "hc_moe_read.weight", "ffn_pre_exp_norm.weight", skip, n_seqs);
+      if (expert_stage) {
+        router(n_seqs);
+        auto &q = expert_stage->owner;
+        q.ext_oneapi_submit_barrier({l.q.ext_oneapi_submit_barrier()});
+        experts->step(z, ids, weights, reduced, n_seqs, nullptr, nullptr, l.prefill);
+        expert_done.emplace(q.ext_oneapi_submit_barrier());
+      } else if (!experts) {
+        readback(request, n_seqs, profile);
+      }
+    }
+    read_streams(l, streams, "hc_attn_read.weight", "attn_norm.weight", x, n_seqs);
+    if (gdp)
+      gdp->step_batch(l, x, y, slots, positions, n_seqs);
+    else
+      att->step_batch(l, x, y, slots, positions, n_seqs);
+    if (ff && fuse_streams) {
+      write_streams<true>(l, streams, "hc_attn_mix.weight", "hc_attn_write.weight", y, n_seqs,
+                          l.param("hc_ffn_read.weight"), x);
+      l.rms(x, l.param("ffn_norm.weight"), x, dim, epsilon, n_seqs);
+    } else {
+      write_streams(l, streams, "hc_attn_mix.weight", "hc_attn_write.weight", y, n_seqs);
+      if (!ff)
+        return;
+      read_streams(l, streams, "hc_ffn_read.weight", "ffn_norm.weight", x, n_seqs);
+    }
+    feed(n_seqs, profile, request, expert_done);
+    write_streams(l, streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", y, n_seqs);
   }
   void feed(int rows, Phase *profile, HostRequest &request, const std::optional<sycl::event> &expert_done = {}) {
     if (gpu_mtp) {
@@ -709,15 +759,23 @@ struct Block {
 
 // One native NextN layer, with independent sparse KV and the target embedding
 // and output tables. Pair h[t] with token[t+1], never with token[t].
+namespace sx = sycl::ext::oneapi::experimental;
 struct Draft {
   using BF = sycl::ext::oneapi::bfloat16;
+  using Graph = sx::command_graph<sx::graph_state::executable>;
+  int slots_ = 1;
   std::vector<uint8_t> data;
   std::unique_ptr<Block> block;
   const uint16_t *table;
+  const arch::nemochonk::PixtralVisionStore *vision_store = nullptr;
   BF *emb;
   float *concat, *residual, *recursive, *history;
   std::vector<uint16_t> staging;
-  Draft(Layer &head, const std::string &dir, bool v4) : staging(head.capacity * dim) {
+  std::array<std::unique_ptr<Graph>, 2> pre_graphs;
+  std::unique_ptr<Graph> post_graph;
+  bool graph_failed = false;
+  Draft(Layer &head, const std::string &dir, arch::nemochonk::KvMode kv, int slots = 1)
+      : slots_(slots), staging(head.capacity * dim) {
     const auto tensors = read_mtp_index(dir);
     constexpr size_t bytes = 1872648192;
     std::ifstream bin(dir + "/mtp.bin", std::ios::binary | std::ios::ate);
@@ -727,8 +785,8 @@ struct Draft {
     ensure(bin.read(reinterpret_cast<char *>(data.data()), bytes) &&
                digest(data.data(), bytes) == "840aa5636fa7473d6f2a945106bdfbe4a054fea6bb145adfd9636dfdc8284f7b",
            "MTP digest");
-    block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors, MtpExperts::enabled(), v4,
-                                    std::vector<int>{}, nullptr, head.scratch);
+    block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors, MtpExperts::enabled(), kv,
+                                    std::vector<int>{}, nullptr, head.scratch, nullptr, nullptr, slots);
     if (block->gpu_mtp) {
       std::vector<uint8_t>().swap(data);
       std::fprintf(stderr, "NemoChonk MTP MXFP4 card 1: %zu device bytes for experts and scratch\n",
@@ -741,18 +799,27 @@ struct Draft {
     concat = l.alloc<float>(2 * head.capacity * dim);
     residual = l.alloc<float>(head.capacity * dim);
     recursive = l.alloc<float>(dim);
-    history = l.alloc<float>((head.capacity + 1) * dim);
+    // [0..slots-1] = committed last target hidden per slot; [slots] = staging prev; [slots+1..slots+cap] = current batch.
+    history = l.alloc<float>((size_t(slots) + 1 + head.capacity) * dim);
   }
-  void project(const float *h, const int32_t *tokens, int rows) {
+  float *slot_hist(int slot) const { return history + size_t(slot) * dim; }
+  float *work_prev() const { return history + size_t(slots_) * dim; }
+  float *work_cur() const { return history + size_t(slots_ + 1) * dim; }
+  void stage_tokens(const int32_t *tokens, int rows) {
+    for (int i = 0; i < rows; i++) {
+      if (tokens[i] >= vocab_size && vision_store) {
+        std::memcpy(staging.data() + i * dim, vision_store->row_ptr(tokens[i] - vocab_size), 2 * dim);
+      } else {
+        ensure(unsigned(tokens[i]) < vocab_size, "MTP token");
+        std::memcpy(staging.data() + i * dim, table + size_t(tokens[i]) * dim, 2 * dim);
+      }
+    }
+  }
+  void project_device(const float *h, int rows) {
     auto &b = *block;
     auto &l = b.l;
-    for (int i = 0; i < rows; i++) {
-      ensure(unsigned(tokens[i]) < vocab_size, "MTP token");
-      std::memcpy(staging.data() + i * dim, table + size_t(tokens[i]) * dim, 2 * dim);
-    }
     auto *e = emb;
     auto *a = b.x, *u = b.y, *c = concat;
-    l.q.memcpy(e, staging.data(), 2 * rows * dim).wait_and_throw();
     l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) { a[j] = float(e[j]); });
     l.rms(a, l.param("nextn.enorm.weight"), a, dim, epsilon, rows);
     l.rms(h, l.param("nextn.hnorm.weight"), u, dim, epsilon, rows);
@@ -764,29 +831,108 @@ struct Draft {
     l.mv("nextn.eh_proj.weight", concat, residual, rows);
     l.rms(residual, l.param("attn_norm.weight"), a, dim, epsilon, rows);
   }
-  // history[0] carries the last committed target hidden across chunks.
+  void project(const float *h, const int32_t *tokens, int rows) {
+    auto &l = block->l;
+    stage_tokens(tokens, rows);
+    l.q.memcpy(emb, staging.data(), 2 * rows * dim).wait_and_throw();
+    project_device(h, rows);
+  }
+  // slot_hist(slot) carries the last committed target hidden across chunks.
   // Rebuild accepted pairs from target h, discarding recursive predictions.
-  void prime(int pos, const int32_t *tokens, int rows) {
+  void prime(int slot, int pos, const int32_t *tokens, int rows) {
     int skip = pos == 0;
     auto &b = *block;
     int start = pos - 1 + skip;
-    b.att->rewind(start);
+    b.att->rewind(slot, start);
+    if (!skip)
+      b.l.q.memcpy(work_prev(), slot_hist(slot), dim * sizeof(float));
     if (rows > skip) {
-      project(history + skip * dim, tokens + skip, rows - skip);
-      b.att->append(b.l, b.x, start, rows - skip);
+      project(work_prev() + skip * dim, tokens + skip, rows - skip);
+      b.att->append(b.l, b.x, slot, start, rows - skip);
     }
-    b.l.q.memcpy(history, history + rows * dim, dim * sizeof(float));
+    b.l.q.memcpy(slot_hist(slot), work_prev() + size_t(rows) * dim, dim * sizeof(float));
   }
-  void propose(const float *h, int32_t token, int pos, Phase *phase) {
-    project(h, &token, 1);
+  void propose(int slot, const float *h, int32_t token, int pos, Phase *phase, bool use_graphs = false) {
     auto &b = *block;
     auto &l = b.l;
     auto *r = residual, *y = b.y;
-    l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon);
+    const bool can_graph = use_graphs && slot == 0 && !graph_failed && b.gpu_mtp && !phase &&
+                           !l.events && !b.hot && (h == slot_hist(0) || h == recursive);
+    if (can_graph) {
+      if (!l.converted)
+        l.cast_input(concat, 1, 2 * dim);
+      stage_tokens(&token, 1);
+      l.q.memcpy(emb, staging.data(), 2 * dim).wait_and_throw();
+      const int h_idx = (h == recursive) ? 1 : 0;
+      if (!pre_graphs[h_idx]) {
+        try {
+          sx::command_graph<sx::graph_state::modifiable> g(l.q.get_context(), l.q.get_device());
+          g.begin_recording(l.q);
+          try {
+            project_device(h, 1);
+            l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon);
+          } catch (...) {
+            g.end_recording();
+            throw;
+          }
+          g.end_recording();
+          pre_graphs[h_idx] = std::make_unique<Graph>(g.finalize());
+        } catch (const sycl::exception &error) {
+          if (l.q.ext_oneapi_get_state() != sx::queue_state::executing)
+            throw;
+          graph_failed = true;
+          std::fprintf(stderr, "NemoChonk disabling MTP draft graphs: %s\n", error.what());
+        }
+      }
+      if (!graph_failed) {
+        l.q.ext_oneapi_graph(*pre_graphs[h_idx]);
+        b.att->step(l, b.x, y, slot, pos, 1);
+        if (!post_graph) {
+          try {
+            HostRequest dummy;
+            sx::command_graph<sx::graph_state::modifiable> g(l.q.get_context(), l.q.get_device());
+            g.begin_recording(l.q);
+            try {
+              l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
+              l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon);
+              b.feed(1, nullptr, dummy);
+              l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
+              l.rms(r, l.param("nextn.shared_head_norm.weight"), recursive, dim, epsilon);
+            } catch (...) {
+              g.end_recording();
+              throw;
+            }
+            g.end_recording();
+            post_graph = std::make_unique<Graph>(g.finalize());
+          } catch (const sycl::exception &error) {
+            if (l.q.ext_oneapi_get_state() != sx::queue_state::executing)
+              throw;
+            graph_failed = true;
+            std::fprintf(stderr, "NemoChonk disabling MTP draft post graph: %s\n", error.what());
+          }
+        }
+        if (!graph_failed) {
+          l.q.ext_oneapi_graph(*post_graph);
+          return;
+        }
+        HostRequest request;
+        l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
+        l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon);
+        b.feed(1, phase, request);
+        l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
+        l.rms(r, l.param("nextn.shared_head_norm.weight"), recursive, dim, epsilon);
+        return;
+      }
+      project_device(h, 1);
+      l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon);
+    } else {
+      project(h, &token, 1);
+      l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon);
+    }
     HostRequest request;
     if (!b.gpu_mtp)
       b.readback(request, 1, phase);
-    b.att->step(l, b.x, y, pos);
+    b.att->step(l, b.x, y, slot, pos, 1);
     l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
     l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon);
     b.feed(1, phase, request);
@@ -835,9 +981,66 @@ Placement plan_placement(const std::string &dir, const std::string &mtp) {
   return plan;
 }
 
-namespace sx = sycl::ext::oneapi::experimental;
+// Self-contained spill payload header shared by Host-RAM and NVMe Tier-2 records.
+struct NemoSpillHdr {
+  static constexpr uint32_t kMagic = 0x4E4D5350u; // "NMSP"
+  static constexpr uint32_t kVer = 1u;
+  uint32_t magic = kMagic;
+  uint32_t ver = kVer;
+  int32_t pos = 0;
+  int32_t kv_mode = 0;
+  int32_t has_draft = 0;
+  uint32_t reserved = 0;
+  uint64_t payload_bytes = 0;
+};
+
+struct RawBuf {
+  char *p = nullptr;
+  size_t n = 0;
+  RawBuf() = default;
+  RawBuf(const RawBuf &) = delete;
+  RawBuf &operator=(const RawBuf &) = delete;
+  RawBuf(RawBuf &&o) noexcept : p(o.p), n(o.n) {
+    o.p = nullptr;
+    o.n = 0;
+  }
+  RawBuf &operator=(RawBuf &&o) noexcept {
+    if (this != &o) {
+      reset();
+      p = o.p;
+      n = o.n;
+      o.p = nullptr;
+      o.n = 0;
+    }
+    return *this;
+  }
+  ~RawBuf() { reset(); }
+  void reset() {
+    if (p) {
+      std::free(p);
+      p = nullptr;
+    }
+    n = 0;
+  }
+  bool alloc(size_t bytes) {
+    reset();
+    if (bytes == 0)
+      return true;
+    void *mem = std::malloc(bytes);
+    if (!mem)
+      return false;
+#ifdef MADV_HUGEPAGE
+    if (bytes >= (2ull << 20))
+      (void)::madvise(mem, bytes, MADV_HUGEPAGE);
+#endif
+    p = static_cast<char *>(mem);
+    n = bytes;
+    return true;
+  }
+};
+
 struct Model::Impl {
-  // Both KV prefixes stay in place. The host stores GDP state and, for
+  // Both KV prefixes stay in place while parked. The host stores GDP state and, for
   // MTP, the last committed target hidden row, never a draft prediction.
   struct Snapshot {
     int pos = 0;
@@ -854,13 +1057,45 @@ struct Model::Impl {
   Phase phases[2][2];
   bool decoding = false;
   int depth = 0, verifying = 0;
+  int verify_slot = 0;
+  bool verify_multi = false;
+  std::vector<int> verify_slots;
+  bool verify_used_host_tape = false;
   double draft_time = 0;
   const float min_margin = draft_margin();
   float margin = 0;
-  std::array<int32_t, 4> inputs{}, picks{};
+  std::vector<int32_t> verify_inputs;
+  std::vector<int32_t> step_picks;
+  int step_n = 0;
+  int last_head_rows = 0;
+  std::vector<float> copy_snap_;
+
+  // Tier-2 Host-RAM & NVMe KV+GDP spill state (0 VRAM overhead when inactive).
+  struct RamRec {
+    int pos = 0;
+    bool has_draft = false;
+    RawBuf buf;
+  };
+  bool spill_ram_on = false;
+  uint64_t spill_ram_cap = 0;
+  uint64_t spill_ram_bytes = 0;
+  uint64_t spill_ram_evicts = 0;
+  uint64_t spill_next_key = 1;
+  std::unordered_map<uint64_t, RamRec> ram_recs;
+  std::deque<uint64_t> ram_lru;
+  std::unique_ptr<model::KvSpill> disk_spill;
+  char *spill_bounce[2]{};
+  static constexpr size_t kSpillBounceBytes = 32ull << 20;
+
   ~Impl() {
     for (auto &q : queues)
       q.wait();
+    for (int c = 0; c < 2; ++c) {
+      if (spill_bounce[c] && size_t(c) < queues.size()) {
+        sycl::free(spill_bounce[c], queues[c]);
+        spill_bounce[c] = nullptr;
+      }
+    }
     if (profile)
       for (int c = 0; c < 2; ++c)
         for (int d = 0; d < 2; ++d)
@@ -880,7 +1115,14 @@ struct Model::Impl {
     }
   }
   Mapping base;
-  int ctx, pos = 0;
+  int ctx;
+  int num_slots = 1;
+  arch::nemochonk::KvMode kv_mode = arch::nemochonk::KvMode::fp16;
+  bool copy_lookup = false;
+  int copy_max_rows = 32;
+  int head_batch = 4;
+  std::vector<int> slot_pos;
+  int last_slot = 0;
   std::vector<sycl::queue> queues;
   std::array<std::unique_ptr<StageScratch>, 4> pools;
   std::array<std::unique_ptr<HostWorker>, 2> workers;
@@ -897,8 +1139,6 @@ struct Model::Impl {
     ensure(!exchange_failed, "incomplete expert exchange, reload the model");
     if (exchanged == decode)
       return;
-    // The prior phase has consumed its expert outputs on the two owner
-    // queues. Never resume inference with a partially exchanged stack.
     exchange_failed = true;
     auto start = PrefillTrace::Clock::now();
     for (auto &q : queues)
@@ -910,17 +1150,25 @@ struct Model::Impl {
     exchanged = decode;
     exchange_failed = false;
     if (trace)
-      std::fprintf(stderr, "NemoChonk expert_exchange decode=%d bytes_per_card=%zu ms=%.4f\n",
-                   decode, pairs.size() * 792 * 1024 * 1024, PrefillTrace::ms(start));
+      std::fprintf(stderr, "NemoChonk expert_exchange decode=%d bytes_per_card=%zu ms=%.4f\n", decode,
+                   pairs.size() * 792 * 1024 * 1024, PrefillTrace::ms(start));
   }
   std::unique_ptr<Layer> head, peer_head;
   static constexpr int half_vocab = vocab_size / 2;
   float *peer_input = nullptr, *peer_logits = nullptr;
   int *peer_scratch = nullptr;
   Winner *peer_winners = nullptr;
-  std::array<float, 4 * dim> head_transfer;
-  std::array<Winner, 4> peer_results{}, local_results{};
+  std::vector<float> head_transfer;
+  std::array<Winner, arch::nemochonk::kMaxSlots> peer_results{}, local_results{};
+  std::array<float, arch::nemochonk::kMaxSlots> last_row_max{};
+  std::array<int32_t, arch::nemochonk::kMaxSlots> last_row_pick{};
+  GpuSampler gpu_sampler;
+  bool gpu_sample_on = [] {
+    const char *v = std::getenv("XEN_NEMO_GPU_SAMPLE");
+    return !v || std::string_view(v) != "0";
+  }();
   std::unique_ptr<Draft> draft;
+  const arch::nemochonk::PixtralVisionStore *vision_store = nullptr;
   std::vector<int> shortlist;
   void init_shortlist(const std::string &dir) {
     shortlist = draft_ids();
@@ -933,7 +1181,6 @@ struct Model::Impl {
       if (spec.key != "output.weight")
         continue;
       ensure(spec.n == vocab_size && spec.k == dim && spec.type == "BF16", "unsupported draft head");
-      // Gather before packing. Never take a prefix of the VNNI byte stream.
       const size_t stride = dim * sizeof(uint16_t);
       std::vector<uint8_t> gathered(shortlist.size() * stride);
       for (size_t r = 0; r < shortlist.size(); ++r)
@@ -953,16 +1200,11 @@ struct Model::Impl {
   float *short_logits = nullptr;
   int *short_scratch = nullptr;
   using Graph = sx::command_graph<sx::graph_state::executable>;
-  std::array<std::unique_ptr<Graph>, 40> graphs;
+  // Indexed by [rows - 1][verify ? 1 : 0][layer_start] for rows in 1..4 (decode & MTP verify).
+  std::array<std::array<std::array<std::unique_ptr<Graph>, 40>, 2>, 4> graphs;
   bool use_graphs;
-  // Decode only. Capture runs of GPU-only GDP blocks. All USM addresses
-  // are fixed for the model lifetime. Attention consumes a dynamic position
-  // and CPU experts synchronize with the host, so both are graph boundaries.
-  void stage(int card, int position, int rows, Phase *phase) {
-    PrefillTrace stats;
-    stats.sync = sync_copies;
-    TraceScope scope(trace && !decoding ? &stats : nullptr);
-    float *x = stream[card];
+
+  void set_stage_flags(int card) {
     const int end = (card + 1) * 20;
     for (int i = card * 20; i < end; ++i) {
       auto &l = blocks[i]->l;
@@ -984,57 +1226,81 @@ struct Model::Impl {
           draft->block->l.events = events;
       }
     }
+  }
+
+  void stage(int card, int slot, int position, int rows, Phase *phase, bool gdp_verify) {
+    PrefillTrace stats;
+    stats.sync = sync_copies;
+    TraceScope scope(trace && !decoding ? &stats : nullptr);
+    float *x = stream[card];
+    const int end = (card + 1) * 20;
+    set_stage_flags(card);
     auto eligible = [&](int i) {
       const auto &b = blocks[i];
       return b->gdp && (!b->moe || b->experts);
     };
     auto &q = queues[card];
+    const bool allow_graphs =
+        use_graphs && slot == 0 && decoding && rows >= 1 && rows <= 4 && !verify_used_host_tape;
     for (int i = card * 20; i < end;) {
-      if (!use_graphs || !decoding || rows != 1 || !eligible(i)) {
-        blocks[i++]->forward(x, position, rows, phase, verifying > 0);
+      if (!allow_graphs || !eligible(i)) {
+        blocks[i++]->forward(x, slot, position, rows, phase, gdp_verify);
         continue;
       }
       int j = i + 1;
       while (j < end && eligible(j))
         ++j;
-      if (!graphs[i]) {
+      auto &g_slot = graphs[rows - 1][gdp_verify ? 1 : 0][i];
+      if (!g_slot) {
+        for (int k = i; k < j; ++k) {
+          if (gdp_verify && rows > 1)
+            blocks[k]->gdp->ensure_verify_tape(blocks[k]->l);
+          if (!blocks[k]->l.converted)
+            blocks[k]->l.cast_input(blocks[k]->x, 1, 1);
+        }
         try {
           sx::command_graph<sx::graph_state::modifiable> graph(q.get_context(), q.get_device());
           graph.begin_recording(q);
           try {
             for (int k = i; k < j; ++k)
-              blocks[k]->forward(x, position, 1, phase);
+              blocks[k]->forward(x, slot, position, rows, phase, gdp_verify);
           } catch (...) {
             graph.end_recording();
             throw;
           }
           graph.end_recording();
-          graphs[i] = std::make_unique<Graph>(graph.finalize());
+          g_slot = std::make_unique<Graph>(graph.finalize());
         } catch (const sycl::exception &error) {
-          // A replay failure cannot be retried safely. Only recording and
-          // finalization have no device side effects to roll back.
           if (q.ext_oneapi_get_state() != sx::queue_state::executing)
             throw;
           for (int k = i; k < j; ++k)
-            blocks[k]->gdp->cancel_recording(position);
+            blocks[k]->gdp->cancel_recording(slot, position, rows);
           use_graphs = false;
           std::fprintf(stderr, "NemoChonk disabling command graphs: %s\n", error.what());
           continue;
         }
         if (profile)
-          std::fprintf(stderr, "NemoChonk graph card=%d layers=%d..%d\n", card, i, j - 1);
+          std::fprintf(stderr, "NemoChonk graph card=%d layers=%d..%d rows=%d verify=%d\n", card, i, j - 1, rows,
+                       gdp_verify ? 1 : 0);
       } else {
-        // Recording advanced these counters on the first call. Subsequent
-        // graph submissions only execute device code.
         for (int k = i; k < j; ++k)
-          blocks[k]->gdp->replay(position);
+          blocks[k]->gdp->replay(slot, position, rows);
       }
-      q.ext_oneapi_graph(*graphs[i]);
+      q.ext_oneapi_graph(*g_slot);
       i = j;
     }
     if (prompt_trace)
       stats.report(card, position, rows);
   }
+
+  void stage_batch(int card, const int *slots, const int *positions, int n_seqs, Phase *phase) {
+    float *x = stream[card];
+    const int end = (card + 1) * 20;
+    set_stage_flags(card);
+    for (int i = card * 20; i < end; ++i)
+      blocks[i]->forward_batch(x, slots, positions, n_seqs, phase);
+  }
+
   float *stream[2], *final_norm, *gpu_logits;
   sycl::ext::oneapi::bfloat16 *emb;
   using Streams = std::array<float, dim * 3>;
@@ -1052,19 +1318,30 @@ struct Model::Impl {
   bool wide_handoff = false;
   std::vector<float> row;
   int best = -1, pending = -1;
-  Impl(const std::string &dir, int context, int snapshots, bool capture, bool v4, int chunk)
-      : base(dir + "/base.gguf"), ctx(context), use_graphs(capture), outer(configured_chunk(chunk)), row(vocab_size) {
-    ensure(arch::nemochonk::context_supported(ctx), "expected 1..262144 context");
-    ensure(snapshots >= 0 && snapshots <= 32, "invalid snapshot capacity");
-    cache.resize(snapshots);
+
+  Impl(const std::string &dir, int context, int snapshots, bool capture, arch::nemochonk::KvMode kv, int chunk,
+       int slots, bool copy_lk)
+      : base(dir + "/base.gguf"), ctx(context), num_slots(slots), kv_mode(kv), copy_lookup(copy_lk),
+        copy_max_rows(std::min(32, configured_prefill_rows())), head_batch(std::max(4, slots)),
+        slot_pos(size_t(slots), 0), head_transfer(size_t(std::max(4, slots)) * dim), use_graphs(capture),
+        outer(configured_chunk(chunk)), row(vocab_size) {
+    ensure(arch::nemochonk::context_supported(ctx), "expected 1..1048576 context");
+    ensure(num_slots >= 1 && num_slots <= arch::nemochonk::kMaxSlots, "expected 1..8 slots");
+    ensure(snapshots >= 0 && snapshots <= 128, "invalid snapshot capacity");
+    cache.resize(size_t(snapshots));
+    verify_inputs.resize(size_t(std::max(head_batch, copy_max_rows)), 0);
+    step_picks.resize(size_t(std::max(head_batch, copy_max_rows)), 0);
     ensure(!min_margin || device_pick, "adaptive drafts require device picks");
     const bool int8 = enabled("XEN_NEMO_INT8");
-    std::fprintf(stderr, "NemoChonk prefill window=%d dense_a8=%d expert_a8=%d stage=%d chunk_gdp=%d\n",
-                 outer, int8 && enabled("XEN_NEMO_DENSE_A8"), enabled("XEN_NEMO_EXPERT_A8"),
-                 enabled("XEN_NEMO_STAGE"), enabled("XEN_NEMO_GDP_CHUNK"));
+    std::fprintf(stderr, "NemoChonk prefill window=%d slots=%d copy_lookup=%d dense_a8=%d expert_a8=%d stage=%d chunk_gdp=%d\n",
+                 outer, num_slots, copy_lookup ? 1 : 0, int8 && enabled("XEN_NEMO_DENSE_A8"),
+                 enabled("XEN_NEMO_EXPERT_A8"), enabled("XEN_NEMO_STAGE"), enabled("XEN_NEMO_GDP_CHUNK"));
     if (int8)
       std::fprintf(stderr, "NemoChonk experimental INT8 projections and output head, BF16 decode activations\n");
-    std::fprintf(stderr, "NemoChonk KV %s, FP16 sparse index\n", v4 ? "int8-v4" : "fp16");
+    const char *kv_name = kv_mode == arch::nemochonk::KvMode::int4    ? "int4 (rotated G64), FP8 E4M3 scaled sparse index"
+                          : kv_mode == arch::nemochonk::KvMode::int8_v4 ? "int8-v4, FP16 sparse index"
+                                                                        : "fp16, FP16 sparse index";
+    std::fprintf(stderr, "NemoChonk KV %s (ctx=%d, slots=%d)\n", kv_name, ctx, num_slots);
     int gpu_blocks = 0;
     Index idx = read_index(dir, gpu_blocks);
     auto dev = sycl::device::get_devices(sycl::info::device_type::gpu);
@@ -1076,24 +1353,26 @@ struct Model::Impl {
     std::fprintf(stderr, "NemoChonk %s + %s, %d target INT4 blocks per GPU, %d host MXFP4 blocks\n", first.c_str(),
                  second.c_str(), gpu_blocks, 28 - 2 * gpu_blocks);
     const bool tp = enabled("XEN_NEMO_TP_BACKBONE") || enabled("XEN_NEMO_TP_EXPERTS");
-    ensure(!tp || !capture, "TP2 backbone requires eager execution");
+    ensure(!tp || !use_graphs, "TP2 backbone requires eager execution");
     if (enabled("XEN_NEMO_SPLIT_PREFILL")) {
       ensure(enabled("XEN_NEMO_TP_BACKBONE"), "XEN_NEMO_SPLIT_PREFILL requires XEN_NEMO_TP_BACKBONE=1");
       std::fprintf(stderr, "NemoChonk backbone prefill=layer decode=tp2 experts=%s\n",
                    enabled("XEN_NEMO_TP_EXPERTS") ? "distributed" : "layer");
     }
     queues.reserve(tp ? 4 : 2);
-    ensure(!detailed || !capture, "XEN_NEMO_EVENTS requires --graphs 0");
+    ensure(!detailed || !use_graphs, "XEN_NEMO_EVENTS requires --graphs 0");
     const auto props = detailed ? sycl::property_list{sycl::property::queue::in_order{},
                                                        sycl::property::queue::enable_profiling{}}
                                 : sycl::property_list{sycl::property::queue::in_order{}};
-    if (tp || outer >= 1024) {
+    // XEN_NEMO_HOST_HANDOFF=1 (from @deriknel PR #54): keep separate contexts on boards without PCIe P2P.
+    const bool host_handoff = !tp && enabled("XEN_NEMO_HOST_HANDOFF");
+    if (host_handoff)
+      std::fprintf(stderr, "NemoChonk prompt handoff through host memory\n");
+    if (tp || (outer >= 1024 && !host_handoff)) {
       if (detailed)
         std::fprintf(stderr, "NemoChonk TP2 kernel profiling uses synchronous host staging for peer transfers\n");
-      // Only a shared context can submit cross-device USM copies with
-      // event dependencies. Keep the staged diagnostic and graph paths.
-      wide_handoff = !serial && !detailed && !capture && batch > 128;
-      device_verify = !serial && !detailed && !capture && enabled("XEN_NEMO_VERIFY_DEVICE");
+      wide_handoff = !serial && !detailed && !use_graphs && batch > 128;
+      device_verify = !serial && !detailed && !use_graphs && enabled("XEN_NEMO_VERIFY_DEVICE");
       sycl::context shared(dev);
       for (int i = 0; i < (tp ? 4 : 2); ++i)
         queues.emplace_back(shared, dev[i % 2], props);
@@ -1108,8 +1387,8 @@ struct Model::Impl {
     if (batch > kRows)
       for (size_t i = 0; i < queues.size(); ++i)
         pools[i] = std::make_unique<StageScratch>(queues[i], batch);
-    if (enabled("XEN_NEMO_OVERLAP_EP") && enabled("XEN_NEMO_TP_EXPERTS") && enabled("XEN_NEMO_EP") &&
-        !serial && !detailed) {
+    if (enabled("XEN_NEMO_OVERLAP_EP") && enabled("XEN_NEMO_TP_EXPERTS") && enabled("XEN_NEMO_EP") && !serial &&
+        !detailed) {
       for (int i = 0; i < 2; ++i)
         expert_stages[i] = std::make_unique<ExpertStage>(queues[i], queues[3 - i], row_capacity);
       std::fprintf(stderr, "NemoChonk asynchronous whole experts per stage\n");
@@ -1120,16 +1399,16 @@ struct Model::Impl {
       ensure(!std::any_of(hot.begin(), hot.end(), [](const auto &v) { return !v.empty(); }),
              "XEN_NEMO_STAGE requires an empty hot map");
       if (keep)
-        std::fprintf(stderr, "NemoChonk persistent staged experts=%d per layer bytes=%zu\n",
-                     keep, PrefillStage::cache_bytes(row_capacity, keep));
+        std::fprintf(stderr, "NemoChonk persistent staged experts=%d per layer bytes=%zu\n", keep,
+                     PrefillStage::cache_bytes(row_capacity, keep));
       std::fprintf(stderr, "NemoChonk GPU prefill staging, 2 x 16 experts per stage, %zu scratch bytes each\n",
                    PrefillStage::scratch(row_capacity));
     }
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
-      b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
+      b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, kv_mode, hot[i],
                                   tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(), pools[3 - i / 20].get(),
-                                  expert_stages[i / 20].get());
+                                  expert_stages[i / 20].get(), num_slots);
       if (!b->h_in.empty() && !b->hot && enabled("XEN_NEMO_STAGE")) {
         auto &stage = staging[i / 20];
         if (!stage)
@@ -1168,11 +1447,10 @@ struct Model::Impl {
         ensure(device_pick, "TP head requires device picks");
         ensure(s.n == vocab_size && s.k == dim && s.type == "BF16", "unsupported output matrix");
         peer_head = std::make_unique<Layer>(queues[0], 40, ctx);
-        peer_input = peer_head->alloc<float>(4 * dim);
-        peer_logits = peer_head->alloc<float>(4 * half_vocab);
-        peer_scratch = peer_head->alloc<int>(4 * (half_vocab / 256));
-        peer_winners = peer_head->alloc<Winner>(4);
-        // Split original rows before VNNI packing and per-row quantization.
+        peer_input = peer_head->alloc<float>(size_t(head_batch) * dim);
+        peer_logits = peer_head->alloc<float>(size_t(head_batch) * half_vocab);
+        peer_scratch = peer_head->alloc<int>(size_t(head_batch) * (half_vocab / 256));
+        peer_winners = peer_head->alloc<Winner>(size_t(head_batch));
         s.n /= 2;
         s.bytes /= 2;
         load_tensor(*peer_head, s, base.data);
@@ -1181,46 +1459,114 @@ struct Model::Impl {
       }
       load_tensor(*head, s, base.data);
     }
-    stream[0] = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
-    if (outer >= 1024 && batch < outer && !serial && !detailed)
-      alternate = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
-    stream[1] = head->alloc<float>(row_capacity * dim * 3);
-    final_norm = head->alloc<float>(dim);
-    gpu_logits = head->alloc<float>(4 * (peer_head ? half_vocab : vocab_size));
-    emb = blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(row_capacity * dim);
-    d_pick = head->alloc<int>(4 * (vocab_size / 256));
-    d_winners = head->alloc<Winner>(4);
-    std::fprintf(stderr, "NemoChonk rows=%d pick=%s\n", batch, device_pick ? "device" : "host");
+    stream[0] = blocks[0]->l.alloc<float>(size_t(row_capacity) * dim * 3);
+    if (outer >= 1024 && batch < outer && !serial && !detailed && !host_handoff)
+      alternate = blocks[0]->l.alloc<float>(size_t(row_capacity) * dim * 3);
+    stream[1] = head->alloc<float>(size_t(row_capacity) * dim * 3);
+    final_norm = head->alloc<float>(size_t(std::max(head_batch, copy_max_rows)) * dim);
+    gpu_logits = head->alloc<float>(size_t(head_batch) * (peer_head ? half_vocab : vocab_size));
+    emb = blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(size_t(row_capacity) * dim);
+    d_pick = head->alloc<int>(size_t(head_batch) * (vocab_size / 256));
+    d_winners = head->alloc<Winner>(size_t(head_batch));
+    if (gpu_sample_on)
+      gpu_sampler.init(*head, peer_head.get(), head_batch);
+    std::fprintf(stderr, "NemoChonk rows=%d pick=%s head_batch=%d gpu_sample=%d\n", batch,
+                 device_pick ? "device" : "host", head_batch, gpu_sample_on ? 1 : 0);
     for (auto &q : queues)
       q.wait_and_throw();
   }
-  void reset() {
-    verifying = 0;
+
+  void reset_slot(int slot) {
+    ensure(slot >= 0 && slot < num_slots, "invalid slot");
+    if (verifying && (verify_multi || verify_slot == slot)) {
+      verifying = 0;
+      verify_multi = false;
+      verify_slots.clear();
+      verify_used_host_tape = false;
+    }
     draft_time = 0;
     if (draft)
-      draft->block->reset();
-    pos = 0;
-    best = pending = -1;
+      draft->block->reset(slot);
+    slot_pos[size_t(slot)] = 0;
+    if (last_slot == slot) {
+      best = pending = -1;
+      step_n = 0;
+      last_head_rows = 0;
+    }
     for (auto &b : blocks)
-      b->reset();
+      b->reset(slot);
   }
-  sycl::event first_card(const int32_t *tokens, int position, Streams *out, int rows, int offset = 0) {
+
+  void ensure_spill_bounce() {
+    for (int c = 0; c < 2; ++c) {
+      if (!spill_bounce[c]) {
+        spill_bounce[c] = sycl::malloc_host<char>(kSpillBounceBytes, queues[c]);
+        ensure(spill_bounce[c] != nullptr, "failed to allocate pinned spill bounce buffer");
+      }
+    }
+  }
+
+  size_t calc_spill_payload_bytes(int pos, bool has_draft) const {
+    size_t bytes = snapshot_floats(has_draft) * sizeof(float);
+    for (const auto &b : blocks) {
+      if (b->att) {
+        for (const auto &p : b->att->kv_pieces(0, pos))
+          bytes += p.second;
+      }
+    }
+    if (has_draft && draft && pos > 1) {
+      for (const auto &p : draft->block->att->kv_pieces(0, pos - 1))
+        bytes += p.second;
+    }
+    return bytes;
+  }
+
+  void ram_evict_to_fit(uint64_t keep_key) {
+    if (spill_ram_cap == 0)
+      return;
+    while (spill_ram_bytes > spill_ram_cap && !ram_lru.empty()) {
+      const uint64_t k = ram_lru.front();
+      ram_lru.pop_front();
+      if (k == keep_key) {
+        if (ram_lru.empty()) {
+          ram_lru.push_back(k);
+          break;
+        }
+        ram_lru.push_back(k);
+        continue;
+      }
+      auto it = ram_recs.find(k);
+      if (it == ram_recs.end())
+        continue;
+      spill_ram_bytes -= it->second.buf.n;
+      ram_recs.erase(it);
+      ++spill_ram_evicts;
+    }
+  }
+
+  sycl::event first_card(int slot, const int32_t *tokens, int position, Streams *out, int rows, int offset = 0,
+                         bool gdp_verify = false) {
     auto *phase = profile ? &phases[0][decoding] : nullptr;
     const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
     const auto *table = static_cast<const uint16_t *>(head->tensors.at("token_embd.weight").data);
     for (int i = 0; i < rows; ++i) {
-      ensure(unsigned(tokens[i]) < vocab_size, "token outside vocabulary");
-      std::memcpy(embedding_rows.data() + (offset + i) * dim, table + size_t(tokens[i]) * dim, dim * 2);
+      if (tokens[i] >= vocab_size && vision_store) {
+        std::memcpy(embedding_rows.data() + size_t(offset + i) * dim,
+                    vision_store->row_ptr(tokens[i] - vocab_size), dim * 2);
+      } else {
+        ensure(unsigned(tokens[i]) < vocab_size, "token outside vocabulary");
+        std::memcpy(embedding_rows.data() + size_t(offset + i) * dim, table + size_t(tokens[i]) * dim, dim * 2);
+      }
     }
     auto *e = emb;
     auto *first = stream[0];
-    queues[0].memcpy(e, embedding_rows.data() + offset * dim, rows * dim * 2);
-    queues[0].parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) {
-      int i = j[0];
+    queues[0].memcpy(e, embedding_rows.data() + size_t(offset) * dim, size_t(rows) * dim * 2);
+    queues[0].parallel_for(sycl::range<1>(size_t(rows) * dim), [=](sycl::id<1> j) {
+      const size_t i = j[0];
       first[i * 3] = first[i * 3 + 1] = first[i * 3 + 2] = float(e[i]);
     });
-    stage(0, position, rows, phase);
-    auto done = out ? queues[0].memcpy(out, first, rows * sizeof(Streams)) : queues[0].ext_oneapi_submit_barrier();
+    stage(0, slot, position, rows, phase, gdp_verify);
+    auto done = out ? queues[0].memcpy(out, first, size_t(rows) * sizeof(Streams)) : queues[0].ext_oneapi_submit_barrier();
     if (out)
       done.wait_and_throw();
     if (phase) {
@@ -1229,28 +1575,33 @@ struct Model::Impl {
     }
     return done;
   }
-  void second_card(const Streams *in, int position, int rows, const int32_t *tokens) {
+
+  void second_card(int slot, const Streams *in, int position, int rows, const int32_t *tokens, bool gdp_verify = false,
+                   bool prime_draft = true) {
     auto *phase = profile ? &phases[1][decoding] : nullptr;
     const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
     if (in)
-      queues[1].memcpy(stream[1], in, rows * sizeof(Streams)).wait_and_throw();
-    stage(1, position, rows, phase);
+      queues[1].memcpy(stream[1], in, size_t(rows) * sizeof(Streams)).wait_and_throw();
+    stage(1, slot, position, rows, phase, gdp_verify);
     if (depth) {
-      read_streams(*head, stream[1], "hc_head_read.weight", "output_norm.weight", draft->history + dim, rows);
-      if (!verifying)
-        draft->prime(position, tokens, rows);
+      read_streams(*head, stream[1], "hc_head_read.weight", "output_norm.weight", draft->work_cur(), rows);
+      if (prime_draft && !verifying)
+        draft->prime(slot, position, tokens, rows);
     }
-    // Device 1 can still have queued work when submission ends.
     if (phase) {
       phase->rows += rows;
       phase->elapsed += Phase::seconds(before);
     }
   }
+
   void predict(int last) {
-    read_streams(*head, stream[1] + last * 3 * dim, "hc_head_read.weight", "output_norm.weight", final_norm);
-    project_head(final_norm);
+    read_streams(*head, stream[1] + size_t(last) * 3 * dim, "hc_head_read.weight", "output_norm.weight", final_norm);
+    project_head(final_norm, 1, nullptr, false);
   }
+
   void project_head(const float *x, int rows = 1, int32_t *out = nullptr, bool confidence = false) {
+    ensure(rows >= 1 && rows <= head_batch, "project_head rows exceed head_batch");
+    last_head_rows = rows;
     if (!peer_head) {
       head->mv("output.weight", x, gpu_logits, rows);
       select(gpu_logits, rows, out, confidence);
@@ -1258,10 +1609,8 @@ struct Model::Impl {
     }
     if (detailed)
       peer_head->events = head->events == &draft_kernels ? &peer_draft : &times[0][decoding];
-    const size_t bytes = rows * dim * sizeof(float);
+    const size_t bytes = size_t(rows) * dim * sizeof(float);
     if (verifying && device_verify) {
-      // Both shards only read x. The two winner readbacks below fence
-      // the peer copy and both projections before x can be reused.
       queues[0].memcpy(peer_input, x, bytes, queues[1].ext_oneapi_submit_barrier());
       head->mv("output.weight", x, gpu_logits, rows);
     } else {
@@ -1273,26 +1622,31 @@ struct Model::Impl {
     peer_head->mv("output.weight", peer_input, peer_logits, rows);
     pick_rows(*head, gpu_logits, rows, half_vocab, d_pick, d_winners, confidence);
     pick_rows(*peer_head, peer_logits, rows, half_vocab, peer_scratch, peer_winners, confidence);
-    auto local = queues[1].memcpy(local_results.data(), d_winners, rows * sizeof(Winner));
-    queues[0].memcpy(peer_results.data(), peer_winners, rows * sizeof(Winner)).wait_and_throw();
+    auto local = queues[1].memcpy(local_results.data(), d_winners, size_t(rows) * sizeof(Winner));
+    queues[0].memcpy(peer_results.data(), peer_winners, size_t(rows) * sizeof(Winner)).wait_and_throw();
     local.wait_and_throw();
     for (int r = 0; r < rows; ++r) {
       const auto winner = merge_winners(peer_results[r], local_results[r], half_vocab);
       ensure(winner.id >= 0, "non-finite logit");
       best = winner.id;
+      last_row_max[size_t(r)] = winner.score;
+      last_row_pick[size_t(r)] = best;
       if (confidence)
         margin = winner.score - winner.second;
       if (out)
         out[r] = best;
     }
   }
+
   void select(const float *logits, int count, int32_t *out, bool confidence) {
     if (device_pick) {
-      std::array<Winner, 4> winners;
+      std::array<Winner, arch::nemochonk::kMaxSlots> winners;
       pick_rows(*head, logits, count, vocab_size, d_pick, d_winners, confidence);
-      queues[1].memcpy(winners.data(), d_winners, count * sizeof(Winner)).wait_and_throw();
+      queues[1].memcpy(winners.data(), d_winners, size_t(count) * sizeof(Winner)).wait_and_throw();
       for (int r = 0; r < count; ++r) {
         best = winners[r].id;
+        last_row_max[size_t(r)] = winners[r].score;
+        last_row_pick[size_t(r)] = best;
         if (confidence)
           margin = winners[r].score - winners[r].second;
         ensure(unsigned(best) < vocab_size, "non-finite logit");
@@ -1302,71 +1656,86 @@ struct Model::Impl {
       return;
     }
     for (int r = 0; r < count; ++r) {
-      queues[1].memcpy(row.data(), logits + r * vocab_size, vocab_size * sizeof(float)).wait_and_throw();
+      queues[1].memcpy(row.data(), logits + size_t(r) * vocab_size, vocab_size * sizeof(float)).wait_and_throw();
       best = 0;
       for (int i = 0; i < vocab_size; i++) {
         ensure(std::isfinite(row[i]), "non-finite logit");
         if (row[i] > row[best])
           best = i;
       }
+      last_row_max[size_t(r)] = row[best];
+      last_row_pick[size_t(r)] = best;
       if (out)
         out[r] = best;
     }
   }
-  void copy_logits(std::vector<float> &out, int rows = 1) {
+
+  void copy_logits_direct(float *dst_base, int rows) {
     if (peer_head) {
-      out.resize(size_t(rows) * vocab_size);
       for (int i = 0; i < rows; ++i) {
-        auto *dst = out.data() + i * vocab_size;
-        queues[0].memcpy(dst, peer_logits + i * half_vocab, half_vocab * sizeof(float)).wait_and_throw();
-        queues[1].memcpy(dst + half_vocab, gpu_logits + i * half_vocab, half_vocab * sizeof(float)).wait_and_throw();
+        auto *dst = dst_base + size_t(i) * vocab_size;
+        queues[0].memcpy(dst, peer_logits + size_t(i) * half_vocab, half_vocab * sizeof(float)).wait_and_throw();
+        queues[1].memcpy(dst + half_vocab, gpu_logits + size_t(i) * half_vocab, half_vocab * sizeof(float)).wait_and_throw();
       }
       return;
     }
-    if (!device_pick && !verifying) {
+    queues[1].memcpy(dst_base, gpu_logits, size_t(rows) * vocab_size * sizeof(float)).wait_and_throw();
+  }
+
+  void copy_logits(std::vector<float> &out, int rows = 1) {
+    if (!device_pick && !verifying && rows == 1 && last_head_rows == 1 && !peer_head) {
       out = row;
       return;
     }
     out.resize(size_t(rows) * vocab_size);
-    queues[1].memcpy(out.data(), gpu_logits, out.size() * sizeof(float)).wait_and_throw();
+    if (rows <= last_head_rows) {
+      copy_logits_direct(out.data(), rows);
+      return;
+    }
+    // Chunked logits readback for wide verify (rows > head_batch): re-project from final_norm on Card 1.
+    for (int off = 0; off < rows; off += head_batch) {
+      const int n = std::min(head_batch, rows - off);
+      project_head(final_norm + size_t(off) * dim, n, nullptr, false);
+      copy_logits_direct(out.data() + size_t(off) * vocab_size, n);
+    }
+    last_head_rows = 0;
   }
-  // Keep both residual buffers on device 0. The consumer copies directly
-  // into its in-order stream. Only reuse a slot after that copy completes.
-  // Each embedding upload has a distinct host slice for the full chunk.
-  void pipeline(const int32_t *tokens, int n) {
+
+  void pipeline(int slot, const int32_t *tokens, int n) {
+    const int p0 = slot_pos[size_t(slot)];
     const std::array<float *, 2> slots{stream[0], alternate};
     std::array<std::optional<sycl::event>, 2> consumed;
     auto start = [&](int i) {
-      const int slot = (i / batch) % 2;
-      auto fence = consumed[slot];
-      return std::async(std::launch::async, [&, this, i, slot, fence] {
+      const int buf = (i / batch) % 2;
+      auto fence = consumed[buf];
+      return std::async(std::launch::async, [&, this, i, buf, fence] {
         if (fence)
           queues[0].ext_oneapi_submit_barrier({*fence});
-        stream[0] = slots[slot];
-        return first_card(tokens + i, pos + i, nullptr, std::min(batch, n - i), i);
+        stream[0] = slots[buf];
+        return first_card(slot, tokens + i, p0 + i, nullptr, std::min(batch, n - i), i, false);
       });
     };
     try {
       auto producer = start(0);
       for (int i = 0; i < n; i += batch) {
-        const int slot = (i / batch) % 2, count = std::min(batch, n - i);
+        const int buf = (i / batch) % 2, count = std::min(batch, n - i);
         auto ready = producer.get();
         if (trace) {
           PrefillTrace stats;
           stats.sync = sync_copies;
           TraceScope scope(&stats);
-          consumed[slot] = peer_copy(PrefillTrace::stage, queues[1], stream[1], slots[slot], count * sizeof(Streams), ready);
-          stats.report(1, pos + i, 0);
+          consumed[buf] =
+              peer_copy(PrefillTrace::stage, queues[1], stream[1], slots[buf], size_t(count) * sizeof(Streams), ready);
+          stats.report(1, p0 + i, 0);
         } else {
-          consumed[slot] = queues[1].memcpy(stream[1], slots[slot], count * sizeof(Streams), ready);
+          consumed[buf] = queues[1].memcpy(stream[1], slots[buf], size_t(count) * sizeof(Streams), ready);
         }
         if (i + count < n)
           producer = start(i + count);
-        second_card(nullptr, pos + i, count, tokens + i);
+        second_card(slot, nullptr, p0 + i, count, tokens + i, false, true);
       }
       queues[1].wait_and_throw();
     } catch (...) {
-      // The future has joined. Drain both queues before reusing uploads.
       stream[0] = slots[0];
       for (auto &q : queues)
         q.wait();
@@ -1374,40 +1743,36 @@ struct Model::Impl {
     }
     stream[0] = slots[0];
   }
-  void forward(const int32_t *tokens, int n) {
-    ensure(n > 0 && n <= ctx - pos, "context exhausted");
+
+  void forward(int slot, const int32_t *tokens, int n) {
+    ensure(slot >= 0 && slot < num_slots, "invalid slot");
+    int &p = slot_pos[size_t(slot)];
+    ensure(n > 0 && n <= ctx - p, "context exhausted");
     place_experts(decoding);
     if (!decoding && alternate && n > batch) {
-      pipeline(tokens, n);
+      pipeline(slot, tokens, n);
     } else if (!decoding && wide_handoff && n <= batch) {
-      // A single physical prompt batch needs no producer thread or second
-      // buffer. The prefill completion wait below fences embedding reuse.
-      auto ready = first_card(tokens, pos, nullptr, n);
+      auto ready = first_card(slot, tokens, p, nullptr, n, 0, false);
       PrefillTrace stats;
       stats.sync = sync_copies;
       TraceScope scope(trace ? &stats : nullptr);
-      peer_copy(PrefillTrace::stage, queues[1], stream[1], stream[0], n * sizeof(Streams), ready);
+      peer_copy(PrefillTrace::stage, queues[1], stream[1], stream[0], size_t(n) * sizeof(Streams), ready);
       if (trace)
-        stats.report(1, pos, 0);
-      second_card(nullptr, pos, n, tokens);
+        stats.report(1, p, 0);
+      second_card(slot, nullptr, p, n, tokens, false, true);
     } else if (n <= batch || serial || decoding) {
       for (int i = 0; i < n; i += batch) {
         int count = std::min(batch, n - i);
-        first_card(tokens + i, pos + i, transfer.data(), count);
-        second_card(transfer.data(), pos + i, count, tokens + i);
+        first_card(slot, tokens + i, p + i, transfer.data(), count, 0, false);
+        second_card(slot, transfer.data(), p + i, count, tokens + i, false, true);
       }
     } else {
-      // One in-order queue and one set of recurrent states per stage. Move a
-      // complete residual row over host memory after layer 19. The first GPU
-      // can begin the next batch while the second finishes the previous one.
-      // At most one outer chunk of staging. On a consumer exception
-      // the async future joins before any storage or input is released.
       std::vector<Streams> rows(n);
       std::vector<std::promise<void>> ready(n);
       auto producer = std::async(std::launch::async, [&, this] {
         for (int i = 0; i < n; i += batch) {
           try {
-            first_card(tokens + i, pos + i, rows.data() + i, std::min(batch, n - i));
+            first_card(slot, tokens + i, p + i, rows.data() + i, std::min(batch, n - i), 0, false);
             ready[i].set_value();
           } catch (...) {
             ready[i].set_exception(std::current_exception());
@@ -1417,30 +1782,100 @@ struct Model::Impl {
       });
       for (int i = 0; i < n; i += batch) {
         ready[i].get_future().get();
-        second_card(rows.data() + i, pos + i, std::min(batch, n - i), tokens + i);
+        second_card(slot, rows.data() + i, p + i, std::min(batch, n - i), tokens + i, false, true);
       }
       producer.get();
     }
-    pos += n;
-    // A non-final prefill chunk needs only recurrent and attention state.
-    // Keep its last residual live until the caller asks for a prediction.
+    p += n;
+    last_slot = slot;
     best = -1;
+    step_n = 1;
     pending = (n - 1) % batch;
-    if (decoding)
+    if (decoding) {
       resolve();
-    else
+      step_picks[0] = best;
+    } else {
       queues[1].wait_and_throw();
+    }
   }
-  std::vector<int32_t> propose(int32_t token, int count) {
-    ensure(depth && pos > 0 && count >= 0 && count <= depth && !verifying, "invalid draft request");
+
+  void forward_batch(const std::vector<int> &slots, const int32_t *tokens) {
+    const int n_seqs = static_cast<int>(slots.size());
+    ensure(n_seqs >= 1 && n_seqs <= num_slots, "invalid batch size");
+    if (n_seqs == 1) {
+      forward(slots[0], tokens, 1);
+      return;
+    }
+    std::array<int, arch::nemochonk::kMaxSlots> positions{};
+    uint32_t seen = 0;
+    for (int r = 0; r < n_seqs; ++r) {
+      const int sl = slots[size_t(r)];
+      ensure(sl >= 0 && sl < num_slots && !(seen & (1u << sl)), "invalid or duplicate batch slot");
+      ensure(slot_pos[size_t(sl)] < ctx, "context exhausted");
+      seen |= (1u << sl);
+      positions[size_t(r)] = slot_pos[size_t(sl)];
+    }
+    place_experts(true);
+    auto *phase0 = profile ? &phases[0][1] : nullptr;
+    const auto before0 = phase0 ? Phase::Clock::now() : Phase::Clock::time_point{};
+    const auto *table = static_cast<const uint16_t *>(head->tensors.at("token_embd.weight").data);
+    for (int i = 0; i < n_seqs; ++i) {
+      if (tokens[i] >= vocab_size && vision_store) {
+        std::memcpy(embedding_rows.data() + size_t(i) * dim,
+                    vision_store->row_ptr(tokens[i] - vocab_size), dim * 2);
+      } else {
+        ensure(unsigned(tokens[i]) < vocab_size, "token outside vocabulary");
+        std::memcpy(embedding_rows.data() + size_t(i) * dim, table + size_t(tokens[i]) * dim, dim * 2);
+      }
+    }
+    auto *e = emb;
+    auto *first = stream[0];
+    queues[0].memcpy(e, embedding_rows.data(), size_t(n_seqs) * dim * 2);
+    queues[0].parallel_for(sycl::range<1>(size_t(n_seqs) * dim), [=](sycl::id<1> j) {
+      const size_t i = j[0];
+      first[i * 3] = first[i * 3 + 1] = first[i * 3 + 2] = float(e[i]);
+    });
+    stage_batch(0, slots.data(), positions.data(), n_seqs, phase0);
+    queues[0].memcpy(transfer.data(), first, size_t(n_seqs) * sizeof(Streams)).wait_and_throw();
+    if (phase0) {
+      phase0->rows += n_seqs;
+      phase0->elapsed += Phase::seconds(before0);
+    }
+
+    auto *phase1 = profile ? &phases[1][1] : nullptr;
+    const auto before1 = phase1 ? Phase::Clock::now() : Phase::Clock::time_point{};
+    queues[1].memcpy(stream[1], transfer.data(), size_t(n_seqs) * sizeof(Streams)).wait_and_throw();
+    stage_batch(1, slots.data(), positions.data(), n_seqs, phase1);
+    read_streams(*head, stream[1], "hc_head_read.weight", "output_norm.weight", final_norm, n_seqs);
+    if (depth) {
+      for (int r = 0; r < n_seqs; ++r) {
+        queues[1].memcpy(draft->work_cur(), final_norm + size_t(r) * dim, dim * sizeof(float));
+        draft->prime(slots[size_t(r)], positions[size_t(r)], tokens + r, 1);
+      }
+    }
+    if (phase1) {
+      phase1->rows += n_seqs;
+      phase1->elapsed += Phase::seconds(before1);
+    }
+    for (int r = 0; r < n_seqs; ++r)
+      slot_pos[size_t(slots[size_t(r)])] += 1;
+    project_head(final_norm, n_seqs, step_picks.data(), false);
+    step_n = n_seqs;
+    pending = -1;
+    best = step_picks[0];
+  }
+
+  std::vector<int32_t> propose(int slot, int32_t token, int count) {
+    ensure(slot >= 0 && slot < num_slots, "invalid draft slot");
+    const int p = slot_pos[size_t(slot)];
+    ensure(depth && p > 0 && count >= 0 && count <= depth && !verifying, "invalid draft request");
     std::vector<int32_t> result;
     const auto start = Phase::Clock::now();
-    // Attribute recursive proposals (including their use of the shared
-    // output matrix) separately from target verification and KV repair.
     if (detailed)
       head->events = draft->block->l.events = &draft_kernels;
-    for (int i = 0; i < count && pos + i + 1 < ctx; ++i) {
-      draft->propose(i ? draft->recursive : draft->history, token, pos - 1 + i, detailed ? &draft_phase : nullptr);
+    for (int i = 0; i < count && p + i + 1 < ctx; ++i) {
+      draft->propose(slot, i ? draft->recursive : draft->slot_hist(slot), token, p - 1 + i,
+                     detailed ? &draft_phase : nullptr, use_graphs);
       const bool confidence = min_margin > 0 && i + 1 < count;
       if (shortlist.empty()) {
         project_head(draft->recursive, 1, nullptr, confidence);
@@ -1456,7 +1891,6 @@ struct Model::Impl {
       }
       token = best;
       result.push_back(token);
-      // This proposal is always verified. Skip only its descendants.
       if (confidence && margin < min_margin)
         break;
     }
@@ -1469,6 +1903,7 @@ struct Model::Impl {
     best = -1;
     return result;
   }
+
   void resolve() {
     if (pending < 0)
       return;
@@ -1476,12 +1911,45 @@ struct Model::Impl {
     pending = -1;
   }
 };
+
 Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth,
-             bool v4, int chunk)
-    : impl(std::make_unique<Impl>(dir, context, snapshots, graphs, v4, chunk)) {
+             arch::nemochonk::KvMode kv, int chunk, int slots, bool copy_lookup, int tp, const DFlashParams &dflash,
+             double vram_reserve_gib, double card0_later_gib) {
+  const char *fab_env = std::getenv("XEN_NEMO_TP_FABRIC");
+  const bool is_pack = std::filesystem::exists(std::filesystem::path(dir) / "trunk.safetensors");
+  const bool use_tp_fabric =
+      is_pack || !dflash.dir.empty() || (tp == 1 || tp == 4) || (!fab_env || std::string_view(fab_env) != "0");
+  if (use_tp_fabric) {
+    TpConfig cfg;
+    cfg.dir = dir;
+    cfg.tp = tp;
+    cfg.context = context;
+    cfg.snapshots = snapshots;
+    cfg.graphs = graphs;
+    cfg.mtp = dflash.dir.empty() ? mtp : std::string{};
+    cfg.mtp_depth = dflash.dir.empty() ? depth : 0;
+    cfg.kv = kv;
+    cfg.chunk = chunk;
+    cfg.slots = slots;
+    cfg.copy_lookup = copy_lookup;
+    cfg.vram_reserve_gib = vram_reserve_gib;
+    cfg.card0_later_gib = card0_later_gib;
+    cfg.dflash_dir = dflash.dir;
+    cfg.dflash_depth = dflash.depth;
+    cfg.dflash_dense_bytes = dflash.dense_bytes;
+    cfg.dflash_cut = dflash.cut;
+    cfg.dflash_cut_explicit = dflash.cut_explicit;
+    cfg.dflash_defer = dflash.defer;
+    cfg.dflash_tree = dflash.tree;
+    cfg.dflash_tree_wide = dflash.tree_wide;
+    cfg.dflash_tree_noise = dflash.tree_noise;
+    tp_impl = make_tp_model(cfg);
+    return;
+  }
+  ensure(tp == 2, "legacy layer-split path requires --tp 2");
+  impl = std::make_unique<Impl>(dir, context, snapshots, graphs, kv, chunk, slots, copy_lookup);
   if (!mtp.empty()) {
-    ensure(!graphs, "MTP requires eager execution");
-    impl->draft = std::make_unique<Draft>(*impl->head, mtp, v4);
+    impl->draft = std::make_unique<Draft>(*impl->head, mtp, kv, slots);
     if (!impl->draft->block->gpu_mtp && enabled("XEN_NEMO_HOST_WORKER")) {
       auto &worker = impl->workers[1];
       if (!worker)
@@ -1492,174 +1960,875 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
   }
   set_depth(depth);
 }
-double Model::draft_seconds() const {
-  return impl->draft_time;
+double Model::draft_seconds() const { return tp_impl ? tp_impl->draft_seconds() : impl->draft_time; }
+bool Model::has_dflash() const { return tp_impl && tp_impl->has_dflash(); }
+double Model::dflash_draft_ms() const { return tp_impl ? tp_impl->dflash_draft_ms() : 0.0; }
+int Model::dflash_passes() const { return tp_impl ? tp_impl->dflash_passes() : 0; }
+void Model::draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
+  if (tp_impl) tp_impl->draft_sampling(slot, key, pos, inv_t);
 }
-int Model::prefill_chunk() const {
-  return impl->outer;
+void Model::capture_enable(bool on) {
+  ensure(tp_impl != nullptr, "capture_enable requires TP Fabric model path");
+  tp_impl->capture_enable(on);
 }
+bool Model::capture_enabled() const { return tp_impl && tp_impl->capture_enabled(); }
+int Model::capture_chunk() const { return tp_impl ? tp_impl->capture_chunk() : 0; }
+void Model::capture_take(int rows, std::vector<uint16_t> &taps, std::vector<uint16_t> &head_input,
+                         std::vector<int32_t> *picks, std::vector<float> *top1_logp) {
+  ensure(tp_impl != nullptr, "capture_take requires TP Fabric model path");
+  tp_impl->capture_take(rows, taps, head_input, picks, top1_logp);
+}
+int Model::prefill_chunk() const { return tp_impl ? tp_impl->prefill_chunk() : impl->outer; }
+int Model::slots() const { return tp_impl ? tp_impl->slots() : impl->num_slots; }
 int Model::max_rows() const {
-  return impl->depth ? 4 : 1;
+  if (tp_impl) return tp_impl->max_rows();
+  return std::max({impl->num_slots, impl->depth ? 4 : 1, impl->copy_lookup ? impl->copy_max_rows : 1});
 }
-int Model::draft_depth(int sequences) const {
-  return sequences == 1 ? impl->depth : 0;
-}
+int Model::lookup_seg_rows_max() const { return tp_impl ? tp_impl->lookup_seg_rows_max() : (impl->copy_lookup ? impl->copy_max_rows : 0); }
+int Model::draft_depth(int sequences) const { return tp_impl ? tp_impl->draft_depth(sequences) : (sequences == 1 ? impl->depth : 0); }
 void Model::set_depth(int depth) {
-  ensure(depth >= 0 && depth <= 3 && (!depth || impl->draft) && !impl->pos, "set depth after begin, before prefill");
+  if (tp_impl) { tp_impl->set_depth(depth); return; }
+  const bool any_live = std::any_of(impl->slot_pos.begin(), impl->slot_pos.end(), [](int p) { return p > 0; });
+  ensure(depth >= 0 && depth <= 3 && (!depth || impl->draft) && !any_live, "set depth after begin, before prefill");
   impl->depth = depth;
 }
-std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int sequences) {
-  ensure(slot == 0 && sequences == 1, "single sequence required");
-  impl->resolve();
-  return impl->propose(first, depth);
+void Model::set_vision_store(const arch::nemochonk::PixtralVisionStore *store) {
+  if (tp_impl) { tp_impl->set_vision_store(store); return; }
+  impl->vision_store = store;
+  if (impl->draft)
+    impl->draft->vision_store = store;
 }
+sycl::queue *Model::card0_queue() {
+  if (tp_impl) return tp_impl->card0_queue();
+  return impl->queues.empty() ? nullptr : &impl->queues[0];
+}
+bool Model::verifies_trees(std::span<const int> slots, std::span<const int> rows) const {
+  if (tp_impl) return tp_impl->verifies_trees(slots, rows);
+  (void)slots; (void)rows;
+  return false;
+}
+
+std::vector<int> Model::draft_parents(int slot) const {
+  if (tp_impl) return tp_impl->draft_parents(slot);
+  return {};
+}
+std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int sequences) {
+  if (tp_impl) return tp_impl->first_drafts(slot, first, depth, sequences);
+  ensure(slot >= 0 && slot < impl->num_slots && sequences >= 1, "invalid first_drafts");
+  impl->resolve();
+  if (sequences != 1 || !impl->depth || depth <= 0)
+    return {};
+  return impl->propose(slot, first, depth);
+}
+
 void Model::verify(const std::vector<SpecSeg> &segments) {
+  if (tp_impl) { tp_impl->verify(segments); return; }
   auto &m = *impl;
-  ensure(segments.size() == 1 && m.depth && m.pos > 0 && !m.verifying, "single MTP segment required");
+  ensure(!segments.empty() && (m.depth > 0 || m.copy_lookup) && !m.verifying, "invalid verify state");
+  if (segments.size() > 1) {
+    const int n_seqs = static_cast<int>(segments.size());
+    ensure(n_seqs <= m.num_slots, "too many verify segments");
+    uint32_t seen_slots = 0;
+    std::vector<int> slots_v(static_cast<size_t>(n_seqs));
+    std::vector<int32_t> toks_v(static_cast<size_t>(n_seqs));
+    for (int r = 0; r < n_seqs; ++r) {
+      const auto &s = segments[static_cast<size_t>(r)];
+      ensure(s.slot >= 0 && s.slot < m.num_slots && !s.parent && s.tokens && s.rows == 1,
+             "multi-slot verify requires 1-row segments");
+      ensure(!(seen_slots & (1u << s.slot)), "duplicate slot in multi-slot verify");
+      seen_slots |= (1u << s.slot);
+      const int p0 = m.slot_pos[size_t(s.slot)];
+      ensure(p0 > 0 && p0 < m.ctx, "invalid multi-slot verify range");
+      slots_v[static_cast<size_t>(r)] = s.slot;
+      toks_v[static_cast<size_t>(r)] = s.tokens[0];
+    }
+    m.decoding = true;
+    m.forward_batch(slots_v, toks_v.data());
+    m.verify_slots = std::move(slots_v);
+    if (m.verify_inputs.size() < static_cast<size_t>(n_seqs))
+      m.verify_inputs.resize(static_cast<size_t>(n_seqs));
+    std::copy_n(toks_v.begin(), n_seqs, m.verify_inputs.begin());
+    m.verify_multi = true;
+    m.verifying = n_seqs;
+    m.verify_used_host_tape = false;
+    return;
+  }
   auto &s = segments.front();
-  ensure(!s.slot && !s.parent && s.tokens && s.rows >= 1 && s.rows <= 4 && s.rows <= m.ctx - m.pos,
-         "invalid verify chain");
+  ensure(s.slot >= 0 && s.slot < m.num_slots && !s.parent && s.tokens && s.rows >= 1, "invalid verify segment");
+  const int p0 = m.slot_pos[size_t(s.slot)];
+  ensure(p0 > 0 && s.rows <= m.ctx - p0, "invalid verify range");
+  const int max_r = std::max(m.depth ? 4 : 1, m.copy_lookup ? m.copy_max_rows : 1);
+  ensure(s.rows <= max_r && s.rows <= m.batch, "verify rows exceed limit");
+
   m.decoding = true;
   m.place_experts(true);
+  m.verify_multi = false;
+  m.verify_slots.clear();
+  m.verify_slot = s.slot;
   m.verifying = s.rows;
-  std::copy_n(s.tokens, s.rows, m.inputs.begin());
-  if (m.device_verify) {
-    // As in prompt pipelining, the consumer queue waits for the producer.
-    // Verification always resolves all picks before the next embedding upload.
-    auto ready = m.first_card(s.tokens, m.pos, nullptr, s.rows);
-    m.queues[1].memcpy(m.stream[1], m.stream[0], s.rows * sizeof(Impl::Streams), ready);
-    m.second_card(nullptr, m.pos, s.rows, s.tokens);
-  } else {
-    m.first_card(s.tokens, m.pos, m.transfer.data(), s.rows);
-    m.second_card(m.transfer.data(), m.pos, s.rows, s.tokens);
+  std::copy_n(s.tokens, s.rows, m.verify_inputs.begin());
+
+  // Use on-device 3-entry GDP tape for MTP <=4 rows; use 0-VRAM host GDP snapshot for wide copy-lookup (>4 rows or no MTP).
+  const bool use_host_tape = (s.rows > 4 || m.depth == 0);
+  m.verify_used_host_tape = use_host_tape;
+  if (use_host_tape && s.rows > 1) {
+    const size_t need_floats = snapshot_floats(m.depth > 0);
+    if (m.copy_snap_.size() != need_floats)
+      m.copy_snap_.resize(need_floats);
+    float *dst = m.copy_snap_.data();
+    for (const auto &b : m.blocks) {
+      if (b->gdp) {
+        b->gdp->save(s.slot, dst);
+        dst += Gdp::snapshot_floats;
+      }
+    }
+    if (m.depth)
+      m.queues[1].memcpy(dst, m.draft->slot_hist(s.slot), dim * sizeof(float));
+    m.queues[0].wait_and_throw();
+    m.queues[1].wait_and_throw();
   }
-  m.project_head(m.draft->history + dim, s.rows, m.picks.data());
+
+  const bool gdp_verify = !use_host_tape;
+  if (m.device_verify) {
+    auto ready = m.first_card(s.slot, s.tokens, p0, nullptr, s.rows, 0, gdp_verify);
+    m.queues[1].memcpy(m.stream[1], m.stream[0], size_t(s.rows) * sizeof(Impl::Streams), ready);
+    m.second_card(s.slot, nullptr, p0, s.rows, s.tokens, gdp_verify, false);
+  } else {
+    m.first_card(s.slot, s.tokens, p0, m.transfer.data(), s.rows, 0, gdp_verify);
+    m.second_card(s.slot, m.transfer.data(), p0, s.rows, s.tokens, gdp_verify, false);
+  }
+
+  // Always read normalized final hidden rows into final_norm (supports both MTP and copy-lookup up to 32 rows).
+  const float *h_src = nullptr;
+  if (m.depth && s.rows <= m.head_batch) {
+    h_src = m.draft->work_cur();
+  } else {
+    read_streams(*m.head, m.stream[1], "hc_head_read.weight", "output_norm.weight", m.final_norm, s.rows);
+    h_src = m.final_norm;
+  }
+
+  if (s.rows <= m.head_batch) {
+    m.project_head(h_src, s.rows, m.step_picks.data(), false);
+  } else {
+    for (int off = 0; off < s.rows; off += m.head_batch) {
+      const int n = std::min(m.head_batch, s.rows - off);
+      m.project_head(m.final_norm + size_t(off) * dim, n, m.step_picks.data() + off, false);
+    }
+    m.last_head_rows = 0; // gpu_logits only holds the last chunk; logits() re-projects from final_norm
+  }
   m.pending = m.best = -1;
 }
+
 std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &accepted) {
+  if (tp_impl) return tp_impl->accept(accepted);
   auto &m = *impl;
+  if (m.verify_multi) {
+    const int n_seqs = static_cast<int>(m.verify_slots.size());
+    ensure(static_cast<int>(accepted.size()) == n_seqs && m.verifying == n_seqs, "invalid multi-slot accept");
+    for (int k = 0; k < n_seqs; ++k) {
+      const auto &a = accepted[static_cast<size_t>(k)];
+      ensure(!a.path && a.next && a.n == 1 && a.depth >= 0 && a.depth <= m.depth, "invalid multi-slot accept item");
+    }
+    const std::vector<int> slots_done = m.verify_slots;
+    m.verifying = 0;
+    m.verify_multi = false;
+    m.verify_slots.clear();
+    m.verify_used_host_tape = false;
+    std::vector<std::vector<int32_t>> out(static_cast<size_t>(n_seqs));
+    for (int k = 0; k < n_seqs; ++k) {
+      const auto &a = accepted[static_cast<size_t>(k)];
+      if (m.depth && a.depth > 0)
+        out[static_cast<size_t>(k)] = m.propose(slots_done[static_cast<size_t>(k)], a.next[0], a.depth);
+    }
+    return out;
+  }
   ensure(accepted.size() == 1 && m.verifying, "no verify pending");
   auto &a = accepted.front();
+  const int slot = m.verify_slot;
+  const int p0 = m.slot_pos[size_t(slot)];
   ensure(!a.path && a.next && a.n >= 1 && a.n <= m.verifying && a.depth >= 0 && a.depth <= m.depth, "invalid prefix");
-  ensure(std::equal(a.next, a.next + a.n - 1, m.inputs.begin() + 1), "non-prefix acceptance");
+  ensure(std::equal(a.next, a.next + a.n - 1, m.verify_inputs.begin() + 1), "non-prefix acceptance");
+
   if (a.n < m.verifying) {
-    for (auto &b : m.blocks) {
-      if (b->gdp)
-        b->gdp->commit_prefix(a.n, m.pos + a.n);
-      else
-        b->att->rewind(m.pos + a.n);
+    if (m.verify_used_host_tape) {
+      // Exact rollback: restore all 32 GDP layers (and draft slot_hist if MTP) from host copy_snap_,
+      // rewind DSA to p0, and replay accepted a.n tokens.
+      const float *src = m.copy_snap_.data();
+      for (auto &b : m.blocks) {
+        if (b->gdp) {
+          b->gdp->restore(slot, src, p0);
+          src += Gdp::snapshot_floats;
+        } else {
+          b->att->rewind(slot, p0);
+        }
+      }
+      if (m.depth)
+        m.queues[1].memcpy(m.draft->slot_hist(slot), src, dim * sizeof(float));
+      m.first_card(slot, m.verify_inputs.data(), p0, m.transfer.data(), a.n, 0, false);
+      m.second_card(slot, m.transfer.data(), p0, a.n, m.verify_inputs.data(), false, false);
+    } else {
+      for (auto &b : m.blocks) {
+        if (b->gdp)
+          b->gdp->commit_prefix(slot, a.n, p0 + a.n);
+        else
+          b->att->rewind(slot, p0 + a.n);
+      }
     }
   }
-  m.draft->prime(m.pos, m.inputs.data(), a.n);
-  m.pos += a.n;
+  if (m.depth)
+    m.draft->prime(slot, p0, m.verify_inputs.data(), a.n);
+  m.slot_pos[size_t(slot)] = p0 + a.n;
   m.verifying = 0;
-  return {m.propose(a.next[a.n - 1], a.depth)};
+  m.verify_used_host_tape = false;
+  if (m.depth && a.depth > 0)
+    return {m.propose(slot, a.next[a.n - 1], a.depth)};
+  return {{}};
 }
-int Model::snap_capacity() const {
-  return static_cast<int>(impl->cache.size());
-}
+
+int Model::snap_capacity() const { return tp_impl ? tp_impl->snap_capacity() : static_cast<int>(impl->cache.size()); }
+
 bool Model::snap_live(int slot) const {
-  return slot == 0 && snap_capacity() > 0 && impl->pos > 0 && !impl->verifying;
+  if (tp_impl) return tp_impl->snap_live(slot);
+  return slot >= 0 && slot < impl->num_slots && snap_capacity() > 0 && impl->slot_pos[size_t(slot)] > 0 &&
+         !impl->verifying;
 }
+
 void Model::resume(int slot) {
+  if (tp_impl) { tp_impl->resume(slot); return; }
   ensure(snap_live(slot), "no live prefix");
-  // Proposals may have appended speculative rows even if none were
-  // committed. The first new token must pair with history[0] again.
   if (impl->depth)
-    impl->draft->block->att->rewind(impl->pos - 1);
+    impl->draft->block->att->rewind(slot, impl->slot_pos[size_t(slot)] - 1);
   impl->draft_time = 0;
   impl->best = impl->pending = -1;
 }
+
 int Model::snap_save(int slot) {
-  ensure(slot == 0 && impl->pos > 0 && !impl->verifying, "invalid snapshot position");
+  if (tp_impl) return tp_impl->snap_save(slot);
+  ensure(slot >= 0 && slot < impl->num_slots && impl->slot_pos[size_t(slot)] > 0 && !impl->verifying,
+         "invalid snapshot position");
   for (int id = 0; id < snap_capacity(); ++id) {
-    auto &snap = impl->cache[id];
+    auto &snap = impl->cache[size_t(id)];
     if (snap.pos)
       continue;
-    snap.data.resize(snapshot_floats(impl->depth > 0));
+    try {
+      snap.data.resize(snapshot_floats(impl->depth > 0));
+    } catch (const std::bad_alloc &) {
+      return -1;
+    }
     auto *dst = snap.data.data();
-    for (const auto &block : impl->blocks)
+    for (const auto &block : impl->blocks) {
       if (block->gdp) {
-        block->gdp->save(dst);
+        block->gdp->save(slot, dst);
         dst += Gdp::snapshot_floats;
       }
+    }
     if (impl->depth)
-      impl->queues[1].memcpy(dst, impl->draft->history, dim * sizeof(float));
+      impl->queues[1].memcpy(dst, impl->draft->slot_hist(slot), dim * sizeof(float));
     for (auto &q : impl->queues)
       q.wait_and_throw();
-    snap.pos = impl->pos;
+    snap.pos = impl->slot_pos[size_t(slot)];
     return id;
   }
   return -1;
 }
+
 void Model::snap_restore(int slot, int id) {
-  ensure(slot == 0 && id >= 0 && id < snap_capacity(), "invalid snapshot id");
-  const auto &snap = impl->cache[id];
-  ensure(snap.pos > 0 && snap.pos <= impl->pos, "snapshot past live prefix");
+  if (tp_impl) { tp_impl->snap_restore(slot, id); return; }
+  ensure(slot >= 0 && slot < impl->num_slots && id >= 0 && id < snap_capacity(), "invalid snapshot id");
+  const auto &snap = impl->cache[size_t(id)];
+  ensure(snap.pos > 0 && snap.pos <= impl->slot_pos[size_t(slot)], "snapshot past live prefix");
   ensure(snap.data.size() == snapshot_floats(impl->depth > 0), "snapshot draft mode mismatch");
   const float *src = snap.data.data();
   for (const auto &block : impl->blocks) {
     if (block->gdp) {
-      block->gdp->restore(src, snap.pos);
+      block->gdp->restore(slot, src, snap.pos);
       src += Gdp::snapshot_floats;
-    } else
-      block->att->rewind(snap.pos);
+    } else {
+      block->att->rewind(slot, snap.pos);
+    }
   }
   if (impl->depth)
-    impl->queues[1].memcpy(impl->draft->history, src, dim * sizeof(float));
+    impl->queues[1].memcpy(impl->draft->slot_hist(slot), src, dim * sizeof(float));
   for (auto &q : impl->queues)
     q.wait_and_throw();
-  impl->pos = snap.pos;
+  impl->slot_pos[size_t(slot)] = snap.pos;
   impl->verifying = 0;
+  impl->verify_multi = false;
+  impl->verify_slots.clear();
+  impl->verify_used_host_tape = false;
   resume(slot);
 }
+
+void Model::snap_fork(int dst, int src, int id) {
+  if (tp_impl) { tp_impl->snap_fork(dst, src, id); return; }
+  ensure(dst >= 0 && dst < impl->num_slots && src >= 0 && src < impl->num_slots && id >= 0 && id < snap_capacity(),
+         "invalid snap_fork args");
+  if (dst == src) {
+    snap_restore(dst, id);
+    return;
+  }
+  const auto &snap = impl->cache[size_t(id)];
+  ensure(snap.pos > 0 && snap.pos <= impl->slot_pos[size_t(src)], "fork snapshot past source live prefix");
+  ensure(snap.data.size() == snapshot_floats(impl->depth > 0), "fork snapshot draft mode mismatch");
+  const float *gsrc = snap.data.data();
+  for (const auto &block : impl->blocks) {
+    if (block->gdp) {
+      block->gdp->restore(dst, gsrc, snap.pos);
+      gsrc += Gdp::snapshot_floats;
+    } else {
+      block->att->copy_kv_d2d(dst, src, snap.pos);
+    }
+  }
+  if (impl->depth) {
+    impl->draft->block->att->copy_kv_d2d(dst, src, std::max(0, snap.pos - 1));
+    impl->queues[1].memcpy(impl->draft->slot_hist(dst), gsrc, dim * sizeof(float));
+  }
+  for (auto &q : impl->queues)
+    q.wait_and_throw();
+  impl->slot_pos[size_t(dst)] = snap.pos;
+  impl->verifying = 0;
+  impl->verify_multi = false;
+  impl->verify_slots.clear();
+  impl->verify_used_host_tape = false;
+  resume(dst);
+}
+
 void Model::snap_free(int id) {
+  if (tp_impl) { tp_impl->snap_free(id); return; }
   ensure(id >= 0 && id < snap_capacity(), "invalid snapshot id");
-  impl->cache[id].pos = 0;
+  impl->cache[size_t(id)].pos = 0;
 }
+
+int64_t Model::kv_fill_tokens() const {
+  if (tp_impl) return tp_impl->kv_fill_tokens();
+  int64_t total = 0;
+  for (int p : impl->slot_pos)
+    total += int64_t(p);
+  return total;
+}
+
+void Model::kv_release(int slot) {
+  if (tp_impl) { tp_impl->kv_release(slot); return; }
+  if (slot < 0 || slot >= impl->num_slots)
+    return;
+  impl->reset_slot(slot);
+}
+
+bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) {
+  if (tp_impl) return tp_impl->spill_init(dir, cap_bytes, err);
+  spill_clear();
+  impl->spill_ram_on = false;
+  impl->spill_ram_cap = 0;
+  impl->spill_ram_bytes = 0;
+  impl->spill_ram_evicts = 0;
+  impl->disk_spill.reset();
+  if (dir.empty())
+    return true;
+  std::string lower = dir;
+  for (char &ch : lower)
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (lower == "ram" || lower == "memory" || lower == "host") {
+    impl->spill_ram_on = true;
+    impl->spill_ram_cap = cap_bytes;
+    return true;
+  }
+  auto sp = std::make_unique<model::KvSpill>();
+  if (!sp->open(dir, cap_bytes, err))
+    return false;
+  impl->disk_spill = std::move(sp);
+  return true;
+}
+
+bool Model::spill_on() const {
+  if (tp_impl) return tp_impl->spill_on();
+  return impl->spill_ram_on || (impl->disk_spill && impl->disk_spill->is_open());
+}
+
+bool Model::spill_ephemeral() const { return tp_impl ? tp_impl->spill_ephemeral() : impl->spill_ram_on; }
+
+uint64_t Model::spill_model_tag() const {
+  if (tp_impl) return tp_impl->spill_model_tag();
+  // Deterministic 64-bit tag encoding arch, kv_mode, ctx, and draft flag.
+  uint64_t h = 0x4E454D4F43484F4Eull;
+  h ^= uint64_t(impl->kv_mode) * 0x9E3779B97F4A7C15ull;
+  h ^= uint64_t(impl->ctx) * 0xBF58476D1CE4E5B9ull;
+  h ^= uint64_t(impl->depth > 0 ? 1u : 0u) * 0x94D049BB133111EBull;
+  return h;
+}
+
+void Model::spill_clear() {
+  if (tp_impl) { tp_impl->spill_clear(); return; }
+  impl->ram_recs.clear();
+  impl->ram_lru.clear();
+  impl->spill_ram_bytes = 0;
+  if (impl->disk_spill && impl->disk_spill->is_open()) {
+    for (uint64_t k : impl->disk_spill->keys())
+      impl->disk_spill->erase(k);
+  }
+}
+
+uint64_t Model::spill_cap_bytes() const {
+  if (tp_impl) return tp_impl->spill_cap_bytes();
+  if (impl->spill_ram_on)
+    return impl->spill_ram_cap;
+  return (impl->disk_spill && impl->disk_spill->is_open()) ? impl->disk_spill->cap_bytes() : 0;
+}
+
+size_t Model::spill_record_bytes(int64_t tokens) const {
+  if (tp_impl) return tp_impl->spill_record_bytes(tokens);
+  if (tokens <= 0 || tokens > impl->ctx)
+    return 0;
+  return sizeof(NemoSpillHdr) + impl->calc_spill_payload_bytes(int(tokens), impl->depth > 0);
+}
+
+uint64_t Model::snap_spill(int slot, int id) {
+  if (tp_impl) return tp_impl->snap_spill(slot, id);
+  if (!spill_on() || slot < 0 || slot >= impl->num_slots || id < 0 || id >= snap_capacity())
+    return 0;
+  const auto &snap = impl->cache[size_t(id)];
+  const int pos = snap.pos;
+  const bool has_draft = impl->depth > 0;
+  if (pos <= 0 || pos > impl->slot_pos[size_t(slot)] || snap.data.size() != snapshot_floats(has_draft))
+    return 0;
+
+  const size_t payload_bytes = impl->calc_spill_payload_bytes(pos, has_draft);
+  const size_t total_bytes = sizeof(NemoSpillHdr) + payload_bytes;
+  if (impl->spill_ram_on && impl->spill_ram_cap > 0 && total_bytes > impl->spill_ram_cap)
+    return 0;
+
+  NemoSpillHdr hdr;
+  hdr.pos = pos;
+  hdr.kv_mode = static_cast<int32_t>(impl->kv_mode);
+  hdr.has_draft = has_draft ? 1 : 0;
+  hdr.payload_bytes = payload_bytes;
+
+  try {
+    impl->ensure_spill_bounce();
+    for (auto &q : impl->queues)
+      q.wait_and_throw();
+
+    if (impl->spill_ram_on) {
+      RawBuf buf;
+      if (!buf.alloc(total_bytes))
+        return 0;
+      char *out = buf.p;
+      std::memcpy(out, &hdr, sizeof(hdr));
+      out += sizeof(hdr);
+      const size_t gdp_bytes = snap.data.size() * sizeof(float);
+      std::memcpy(out, snap.data.data(), gdp_bytes);
+      out += gdp_bytes;
+
+      auto stream_att = [&](Attention &att, int card, int tokens) {
+        for (const auto &piece : att.kv_pieces(slot, tokens)) {
+          size_t done = 0;
+          while (done < piece.second) {
+            const size_t chunk = std::min(Impl::kSpillBounceBytes, piece.second - done);
+            impl->queues[size_t(card)].memcpy(impl->spill_bounce[card], piece.first + done, chunk).wait_and_throw();
+            std::memcpy(out, impl->spill_bounce[card], chunk);
+            out += chunk;
+            done += chunk;
+          }
+        }
+      };
+      for (int i = 0; i < 40; ++i)
+        if (impl->blocks[size_t(i)]->att)
+          stream_att(*impl->blocks[size_t(i)]->att, i / 20, pos);
+      if (has_draft && impl->draft && pos > 1)
+        stream_att(*impl->draft->block->att, 1, pos - 1);
+
+      const uint64_t key = impl->spill_next_key++;
+      impl->spill_ram_bytes += buf.n;
+      impl->ram_recs.emplace(key, Impl::RamRec{pos, has_draft, std::move(buf)});
+      impl->ram_lru.push_back(key);
+      impl->ram_evict_to_fit(key);
+      return key;
+    }
+
+    // NVMe path (CRC32-checked via model::KvSpill::Out).
+    model::KvSpill::Meta m;
+    m.key = impl->disk_spill->next_key();
+    m.kind = model::KvSpill::kSnapshot;
+    m.slot = slot;
+    m.pos = pos;
+    m.aux[0] = static_cast<int64_t>(impl->kv_mode);
+    m.aux[1] = has_draft ? 1 : 0;
+    m.aux[2] = static_cast<int64_t>(spill_model_tag());
+    m.aux[3] = static_cast<int64_t>(payload_bytes);
+    m.bytes = total_bytes;
+
+    model::KvSpill::Out out;
+    std::string err;
+    if (!out.open(*impl->disk_spill, m, &err))
+      return 0;
+    if (!out.write(&hdr, sizeof(hdr)))
+      return 0;
+    if (!out.write(snap.data.data(), snap.data.size() * sizeof(float)))
+      return 0;
+
+    auto stream_att_disk = [&](Attention &att, int card, int tokens) -> bool {
+      for (const auto &piece : att.kv_pieces(slot, tokens)) {
+        size_t done = 0;
+        while (done < piece.second) {
+          const size_t chunk = std::min(Impl::kSpillBounceBytes, piece.second - done);
+          impl->queues[size_t(card)].memcpy(impl->spill_bounce[card], piece.first + done, chunk).wait_and_throw();
+          if (!out.write(impl->spill_bounce[card], chunk))
+            return false;
+          done += chunk;
+        }
+      }
+      return true;
+    };
+    for (int i = 0; i < 40; ++i)
+      if (impl->blocks[size_t(i)]->att && !stream_att_disk(*impl->blocks[size_t(i)]->att, i / 20, pos))
+        return 0;
+    if (has_draft && impl->draft && pos > 1 && !stream_att_disk(*impl->draft->block->att, 1, pos - 1))
+      return 0;
+    if (!out.finish(&err))
+      return 0;
+    return m.key;
+  } catch (...) {
+    return 0;
+  }
+}
+
+bool Model::snap_restore_disk(int slot, uint64_t key) {
+  if (tp_impl) return tp_impl->snap_restore_disk(slot, key);
+  if (!spill_on() || slot < 0 || slot >= impl->num_slots || key == 0 || impl->verifying)
+    return false;
+  const bool want_draft = impl->depth > 0;
+  try {
+    impl->ensure_spill_bounce();
+    for (auto &q : impl->queues)
+      q.wait_and_throw();
+
+    if (impl->spill_ram_on) {
+      auto it = impl->ram_recs.find(key);
+      if (it == impl->ram_recs.end() || it->second.buf.n < sizeof(NemoSpillHdr)) {
+        impl->reset_slot(slot);
+        return false;
+      }
+      const char *in = it->second.buf.p;
+      const size_t avail = it->second.buf.n;
+      NemoSpillHdr hdr;
+      std::memcpy(&hdr, in, sizeof(hdr));
+      in += sizeof(hdr);
+      if (hdr.magic != NemoSpillHdr::kMagic || hdr.ver != NemoSpillHdr::kVer ||
+          hdr.kv_mode != static_cast<int32_t>(impl->kv_mode) || hdr.has_draft != (want_draft ? 1 : 0) ||
+          hdr.pos <= 0 || hdr.pos > impl->ctx) {
+        impl->reset_slot(slot);
+        return false;
+      }
+      const size_t expect_payload = impl->calc_spill_payload_bytes(hdr.pos, want_draft);
+      if (hdr.payload_bytes != expect_payload || avail != sizeof(NemoSpillHdr) + expect_payload) {
+        impl->reset_slot(slot);
+        return false;
+      }
+
+      const size_t gdp_floats = snapshot_floats(want_draft);
+      const size_t gdp_bytes = gdp_floats * sizeof(float);
+      std::vector<float> gdp_host(gdp_floats);
+      std::memcpy(gdp_host.data(), in, gdp_bytes);
+      in += gdp_bytes;
+
+      const float *gsrc = gdp_host.data();
+      for (const auto &b : impl->blocks) {
+        if (b->gdp) {
+          b->gdp->restore(slot, gsrc, hdr.pos);
+          gsrc += Gdp::snapshot_floats;
+        }
+      }
+      if (want_draft && impl->draft)
+        impl->queues[1].memcpy(impl->draft->slot_hist(slot), gsrc, dim * sizeof(float));
+
+      auto restore_att = [&](Attention &att, int card, int tokens) {
+        for (const auto &piece : att.kv_pieces(slot, tokens)) {
+          size_t done = 0;
+          while (done < piece.second) {
+            const size_t chunk = std::min(Impl::kSpillBounceBytes, piece.second - done);
+            std::memcpy(impl->spill_bounce[card], in, chunk);
+            in += chunk;
+            impl->queues[size_t(card)].memcpy(piece.first + done, impl->spill_bounce[card], chunk).wait_and_throw();
+            done += chunk;
+          }
+        }
+        att.set_next(slot, tokens);
+      };
+      for (int i = 0; i < 40; ++i)
+        if (impl->blocks[size_t(i)]->att)
+          restore_att(*impl->blocks[size_t(i)]->att, i / 20, hdr.pos);
+      if (want_draft && impl->draft)
+        restore_att(*impl->draft->block->att, 1, std::max(0, hdr.pos - 1));
+
+      for (auto &q : impl->queues)
+        q.wait_and_throw();
+      impl->slot_pos[size_t(slot)] = hdr.pos;
+      impl->verifying = 0;
+      impl->verify_multi = false;
+      impl->verify_slots.clear();
+      impl->verify_used_host_tape = false;
+      impl->best = impl->pending = -1;
+      impl->draft_time = 0;
+      return true;
+    }
+
+    // NVMe path (CRC32 verified before committing restored slot).
+    model::KvSpill::In in;
+    model::KvSpill::Meta meta;
+    std::string err;
+    if (!in.open(*impl->disk_spill, key, &meta, &err)) {
+      impl->reset_slot(slot);
+      return false;
+    }
+    NemoSpillHdr hdr;
+    if (in.read(&hdr, sizeof(hdr)) != sizeof(hdr)) {
+      impl->reset_slot(slot);
+      return false;
+    }
+    if (hdr.magic != NemoSpillHdr::kMagic || hdr.ver != NemoSpillHdr::kVer ||
+        hdr.kv_mode != static_cast<int32_t>(impl->kv_mode) || hdr.has_draft != (want_draft ? 1 : 0) ||
+        hdr.pos <= 0 || hdr.pos > impl->ctx || hdr.pos != meta.pos ||
+        meta.aux[2] != static_cast<int64_t>(spill_model_tag())) {
+      impl->reset_slot(slot);
+      return false;
+    }
+    const size_t expect_payload = impl->calc_spill_payload_bytes(hdr.pos, want_draft);
+    if (hdr.payload_bytes != expect_payload) {
+      impl->reset_slot(slot);
+      return false;
+    }
+    const size_t gdp_floats = snapshot_floats(want_draft);
+    const size_t gdp_bytes = gdp_floats * sizeof(float);
+    std::vector<float> gdp_host(gdp_floats);
+    if (in.read(gdp_host.data(), gdp_bytes) != gdp_bytes) {
+      impl->reset_slot(slot);
+      return false;
+    }
+    const float *gsrc = gdp_host.data();
+    for (const auto &b : impl->blocks) {
+      if (b->gdp) {
+        b->gdp->restore(slot, gsrc, hdr.pos);
+        gsrc += Gdp::snapshot_floats;
+      }
+    }
+    if (want_draft && impl->draft)
+      impl->queues[1].memcpy(impl->draft->slot_hist(slot), gsrc, dim * sizeof(float));
+
+    auto restore_att_disk = [&](Attention &att, int card, int tokens) -> bool {
+      for (const auto &piece : att.kv_pieces(slot, tokens)) {
+        size_t done = 0;
+        while (done < piece.second) {
+          const size_t chunk = std::min(Impl::kSpillBounceBytes, piece.second - done);
+          if (in.read(impl->spill_bounce[card], chunk) != chunk)
+            return false;
+          impl->queues[size_t(card)].memcpy(piece.first + done, impl->spill_bounce[card], chunk).wait_and_throw();
+          done += chunk;
+        }
+      }
+      att.set_next(slot, tokens);
+      return true;
+    };
+    for (int i = 0; i < 40; ++i) {
+      if (impl->blocks[size_t(i)]->att && !restore_att_disk(*impl->blocks[size_t(i)]->att, i / 20, hdr.pos)) {
+        impl->reset_slot(slot);
+        return false;
+      }
+    }
+    if (want_draft && impl->draft && !restore_att_disk(*impl->draft->block->att, 1, std::max(0, hdr.pos - 1))) {
+      impl->reset_slot(slot);
+      return false;
+    }
+    if (!in.finish(&err)) {
+      impl->reset_slot(slot);
+      return false;
+    }
+    for (auto &q : impl->queues)
+      q.wait_and_throw();
+    impl->slot_pos[size_t(slot)] = hdr.pos;
+    impl->verifying = 0;
+    impl->verify_multi = false;
+    impl->verify_slots.clear();
+    impl->verify_used_host_tape = false;
+    impl->best = impl->pending = -1;
+    impl->draft_time = 0;
+    return true;
+  } catch (...) {
+    impl->reset_slot(slot);
+    return false;
+  }
+}
+
+void Model::spill_drop(uint64_t kv_key, uint64_t snap_key) {
+  if (tp_impl) { tp_impl->spill_drop(kv_key, snap_key); return; }
+  auto drop_one = [&](uint64_t key) {
+    if (key == 0)
+      return;
+    if (impl->spill_ram_on) {
+      auto it = impl->ram_recs.find(key);
+      if (it != impl->ram_recs.end()) {
+        impl->spill_ram_bytes -= it->second.buf.n;
+        impl->ram_recs.erase(it);
+      }
+      return;
+    }
+    if (impl->disk_spill && impl->disk_spill->is_open())
+      impl->disk_spill->erase(key);
+  };
+  drop_one(kv_key);
+  if (snap_key != kv_key)
+    drop_one(snap_key);
+}
+
+bool Model::spill_has(uint64_t key) const {
+  if (tp_impl) return tp_impl->spill_has(key);
+  if (key == 0)
+    return false;
+  if (impl->spill_ram_on)
+    return impl->ram_recs.find(key) != impl->ram_recs.end();
+  return impl->disk_spill && impl->disk_spill->is_open() && impl->disk_spill->has(key);
+}
+
+uint64_t Model::spill_disk_bytes() const {
+  if (tp_impl) return tp_impl->spill_disk_bytes();
+  if (impl->spill_ram_on)
+    return impl->spill_ram_bytes;
+  return (impl->disk_spill && impl->disk_spill->is_open()) ? impl->disk_spill->stats().bytes : 0;
+}
+
+uint64_t Model::spill_evictions() const {
+  if (tp_impl) return tp_impl->spill_evictions();
+  if (impl->spill_ram_on)
+    return impl->spill_ram_evicts;
+  return (impl->disk_spill && impl->disk_spill->is_open()) ? impl->disk_spill->stats().evictions : 0;
+}
+
 Model::~Model() = default;
-int64_t Model::capacity() const {
-  return impl->ctx;
-}
+int64_t Model::capacity() const { return tp_impl ? tp_impl->capacity() : impl->ctx; }
 void Model::begin(int slot) {
-  ensure(slot == 0, "slot");
-  impl->reset();
+  if (tp_impl) { tp_impl->begin(slot); return; }
+  impl->reset_slot(slot);
 }
-void Model::prefill(int slot, const int32_t *tokens, int n, int32_t) {
-  ensure(slot == 0 && n > 0 && n <= prefill_chunk() && n <= capacity() - impl->pos, "prefill limits");
+
+void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
+  if (tp_impl) { tp_impl->prefill(slot, tokens, n, next); return; }
+  ensure(slot >= 0 && slot < impl->num_slots && n > 0 && n <= prefill_chunk() &&
+             n <= capacity() - impl->slot_pos[size_t(slot)],
+         "prefill limits");
   impl->decoding = false;
-  impl->forward(tokens, n);
+  impl->forward(slot, tokens, n);
 }
+
 int32_t Model::prefill_pick() {
+  if (tp_impl) return tp_impl->prefill_pick();
   impl->resolve();
   ensure(impl->best >= 0, "no prediction");
   return impl->best;
 }
+
 void Model::prefill_logits(std::vector<float> &row) {
+  if (tp_impl) { tp_impl->prefill_logits(row); return; }
   prefill_pick();
-  impl->copy_logits(row);
+  impl->copy_logits(row, 1);
 }
+
 void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
-  ensure(slots.size() == 1 && slots[0] == 0, "single sequence required");
+  if (tp_impl) { tp_impl->step(slots, tokens); return; }
+  ensure(!slots.empty() && static_cast<int>(slots.size()) <= impl->num_slots, "invalid step batch");
   impl->decoding = true;
-  impl->forward(tokens, 1);
+  impl->forward_batch(slots, tokens);
 }
+
 void Model::picks(int n, int32_t *out) {
+  if (tp_impl) { tp_impl->picks(n, out); return; }
   if (impl->verifying) {
     ensure(n == impl->verifying, "verify pick rows");
-    std::copy_n(impl->picks.data(), n, out);
+    std::copy_n(impl->step_picks.data(), n, out);
+    return;
+  }
+  if (impl->step_n > 1) {
+    ensure(n == impl->step_n, "batch pick rows");
+    std::copy_n(impl->step_picks.data(), n, out);
     return;
   }
   ensure(n == 1, "pick rows");
   *out = prefill_pick();
 }
+
 void Model::logits(int n, std::vector<float> &out) {
+  if (tp_impl) { tp_impl->logits(n, out); return; }
   if (impl->verifying) {
     ensure(n == impl->verifying, "verify logit rows");
+    impl->copy_logits(out, n);
+    return;
+  }
+  if (impl->step_n > 1) {
+    ensure(n == impl->step_n, "batch logit rows");
     impl->copy_logits(out, n);
     return;
   }
   ensure(n == 1, "logit rows");
   prefill_logits(out);
 }
+
+bool Model::device_sample() const { return tp_impl ? tp_impl->device_sample() : impl->gpu_sample_on; }
+
+bool Model::sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) {
+  if (tp_impl) return tp_impl->sample_gpu(rows, reqs, out);
+  if (!impl->gpu_sample_on || !reqs || !out || rows < 1)
+    return false;
+  if (impl->verifying)
+    ensure(rows == impl->verifying, "verify gpu sample rows");
+  else if (impl->step_n > 1)
+    ensure(rows == impl->step_n, "batch gpu sample rows");
+  else {
+    ensure(rows == 1, "single gpu sample row");
+    impl->resolve();
+  }
+  const int cols1 = impl->peer_head ? Impl::half_vocab : vocab_size;
+  const int cols0 = impl->peer_head ? Impl::half_vocab : 0;
+  sycl::queue *q0 = impl->peer_head ? &impl->queues[0] : nullptr;
+  const float *l0 = impl->peer_head ? impl->peer_logits : nullptr;
+  if (rows <= impl->last_head_rows) {
+    return impl->gpu_sampler.sample(impl->queues[1], impl->gpu_logits, cols1, q0, l0, cols0, rows, reqs,
+                                    impl->last_row_max.data(), impl->last_row_pick.data(), out);
+  }
+  // Wide verify (rows > head_batch, e.g. --copy-lookup 1 with 9..32 rows): chunk from final_norm on GPU.
+  std::vector<int32_t> tmp(size_t(rows), -1);
+  for (int off = 0; off < rows; off += impl->head_batch) {
+    const int n = std::min(impl->head_batch, rows - off);
+    impl->project_head(impl->final_norm + size_t(off) * dim, n, nullptr, false);
+    if (!impl->gpu_sampler.sample(impl->queues[1], impl->gpu_logits, cols1, q0, l0, cols0, n, reqs + off,
+                                  impl->last_row_max.data(), impl->last_row_pick.data(), tmp.data() + off)) {
+      impl->last_head_rows = 0;
+      return false;
+    }
+  }
+  impl->last_head_rows = 0;
+  std::copy_n(tmp.data(), rows, out);
+  return true;
+}
+
+bool Model::prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) {
+  if (tp_impl) return tp_impl->prefill_sample_gpu(req, out);
+  if (!impl->gpu_sample_on)
+    return false;
+  impl->resolve();
+  if (impl->last_head_rows < 1)
+    return false;
+  const int cols1 = impl->peer_head ? Impl::half_vocab : vocab_size;
+  const int cols0 = impl->peer_head ? Impl::half_vocab : 0;
+  sycl::queue *q0 = impl->peer_head ? &impl->queues[0] : nullptr;
+  const float *l0 = impl->peer_head ? impl->peer_logits : nullptr;
+  int32_t tok = -1;
+  if (!impl->gpu_sampler.sample(impl->queues[1], impl->gpu_logits, cols1, q0, l0, cols0, 1, &req,
+                                impl->last_row_max.data(), impl->last_row_pick.data(), &tok))
+    return false;
+  out = tok;
+  return true;
+}
+int Model::cand_tiles() const { return tp_impl ? tp_impl->cand_tiles() : 0; }
+
+int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+  return tp_impl ? tp_impl->logits_cands(rows, T, ids, vals) : 0;
+}
+
 } // namespace xenithium::nemochonk

@@ -408,6 +408,15 @@ def _ver_key(name):
     return tuple(int(x) for x in re.findall(r"\d+", name)) or (0,)
 
 
+def _oneapi_ver_ok(ver):
+    """True when ver contains a oneAPI release YYYY.M >= 2026.2 (2026.2, 2026.3, 2027.x, ...)."""
+    m = re.search(r"(?:^|[^0-9])(20\d{2})\.(\d+)", str(ver or ""))
+    if not m:
+        return False
+    maj, min_ = int(m.group(1)), int(m.group(2))
+    return maj > 2026 or (maj == 2026 and min_ >= 2)
+
+
 def _oneapi_runtime_dirs(root):
     """Every directory under ROOT that has a lib/ and could be a oneAPI release: the umbrella layout's
     ROOT/<ver> and the apt component layout's ROOT/<component>/<ver> (install.sh:1291-1314)."""
@@ -464,14 +473,16 @@ def _detect_oneapi(layout):
     root = os.environ.get("ONEAPI_ROOT") or "/opt/intel/oneapi"
     if os.path.isdir(root):
         try:
-            vers = sorted((d for d in os.listdir(root) if re.match(r"^\d{4}\.\d+$", d)), reverse=True)
+            vers = sorted((d for d in os.listdir(root) if re.match(r"^\d{4}\.\d+(?:\.\d+)?$", d)),
+                          key=_ver_key, reverse=True)
             for v in vers:
                 cand_dirs.append(os.path.join(root, v))
             comp = os.path.join(root, "compiler")
             if os.path.isdir(comp):
-                for v in sorted(os.listdir(comp), reverse=True):
-                    if re.match(r"^\d{4}\.\d+", v):
-                        cand_dirs.append(os.path.join(comp, v))
+                cvers = sorted((v for v in os.listdir(comp) if re.match(r"^\d{4}\.\d+", v)),
+                               key=_ver_key, reverse=True)
+                for v in cvers:
+                    cand_dirs.append(os.path.join(comp, v))
         except OSError:
             pass
     ver = os.environ.get("BLINE_ONEAPI_VERSION") or ""
@@ -558,11 +569,11 @@ def check_driver_runtime(layout, has_layout, repo=None):
         missing.append("Level Zero loader (libze_loader.so.1) missing")
         fixes.append("Run scripts/b70/build-ze-loader.sh or install libze1 + libze-dev.")
     if not oneapi_ver:
-        missing.append("oneAPI 2026.2 not found")
+        missing.append("oneAPI 2026.2+ not found")
         fixes.append("Install %s (or export XEN_ONEAPI)." % rt_pkgs)
-    elif not oneapi_ver.startswith("2026.2"):
-        missing.append("oneAPI is %s (expected 2026.2)" % oneapi_ver)
-        fixes.append("Install oneAPI 2026.2 or set XEN_ONEAPI to your 2026.2 folder.")
+    elif not _oneapi_ver_ok(oneapi_ver):
+        missing.append("oneAPI is %s (needs 2026.2+)" % oneapi_ver)
+        fixes.append("Install oneAPI 2026.2 or newer (2026.2+) or set XEN_ONEAPI.")
     if not dnnl_ok:
         missing.append("oneDNN (libdnnl.so.3) not found")
         fixes.append("Install the oneDNN run-time package intel-oneapi-dnnl-2026.1 (the prebuilt engine loads "

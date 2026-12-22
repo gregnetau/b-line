@@ -45,7 +45,7 @@ std::unique_ptr<Backend> open_backend(const Options &opt, const model::ModelConf
     for (const auto a : e.archs)
       if (a == arch_id) {
         if (opt.kv == "fp16" && arch_id != "nemochonk") throw OptionError("--kv fp16 requires NemoChonk Preview");
-        if (opt.kv == "int4" && arch_id != "muse") throw OptionError("--kv int4 is currently supported on Muse only");
+        if (opt.kv == "int4" && arch_id != "muse" && arch_id != "nemochonk") throw OptionError("--kv int4 is currently supported on Muse and NemoChonk only");
         check_lora(e, opt, arch_id);
         return e.open(opt, cfg, arch_id);
       }
@@ -57,7 +57,7 @@ std::string plan_backend(const Options &opt, const model::ModelConfig &cfg, std:
     for (const auto a : e.archs)
       if (a == arch_id) {
         if (opt.kv == "fp16" && arch_id != "nemochonk") throw OptionError("--kv fp16 requires NemoChonk Preview");
-        if (opt.kv == "int4" && arch_id != "muse") throw OptionError("--kv int4 is currently supported on Muse only");
+        if (opt.kv == "int4" && arch_id != "muse" && arch_id != "nemochonk") throw OptionError("--kv int4 is currently supported on Muse and NemoChonk only");
         if (!e.plan) throw OptionError("--plan: the " + std::string(e.name) + " runtime has no memory plan (its weights are all in VRAM)");
         check_lora(e, opt, arch_id);
         return e.plan(opt, cfg, arch_id);

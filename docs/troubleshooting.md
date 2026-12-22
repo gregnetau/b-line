@@ -278,7 +278,7 @@ skips them, `--low-ram on` forces them. For a hand-started server set the two va
 - **Driver folder not found** (`env-neo.sh: no unpacked driver under NEO_DIR=...`). `NEO_DIR` defaults to
   `$HOME/neo-26.44.40734.8`. If your driver is elsewhere, `export NEO_DIR=...`: a plain `NEO_DIR=...` line in your shell is
   not seen by the scripts you start. Or run `scripts/b70/get-neo-26.44.sh` first.
-- **Another oneAPI.** `XEN_ONEAPI=DIR` picks another oneAPI (default `/opt/intel/oneapi/2026.2`); `XEN_DNNL_ROOT=DIR` picks
+- **Another oneAPI.** `XEN_ONEAPI=DIR` picks another oneAPI (default: newest `>= 2026.2` under `$ONEAPI_ROOT` or `/opt/intel/oneapi`); `XEN_DNNL_ROOT=DIR` picks
   another oneDNN. A folder with `bin/icpx` and `lib` is put on `PATH` and `LD_LIBRARY_PATH`.
 - **`dpkg-deb is missing`.** The driver step unpacks Intel's `.deb` files with it, so it needs Debian or Ubuntu. The repository
   documents no Fedora or other rpm-based path; whether it can work there is **not reproduced** and untested.

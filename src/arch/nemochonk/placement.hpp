@@ -16,14 +16,19 @@ inline constexpr size_t snapshot_floats(bool mtp) {
 }
 
 // Model-local names have already had the blk.N. prefix removed.
-inline bool int8_projection(std::string_view key, bool bf16, int n, bool int8) {
-  return int8 && bf16 && n % 16 == 0 && !key.starts_with("indexer.") && key.find("_shexp") == key.npos;
+// XEN_NEMO_INT8_FULL=1 extends INT8 quantization to shared experts (_shexp) while keeping DSA indexer.* in BF16.
+inline bool int8_projection(std::string_view key, bool bf16, int n, bool int8, bool full = false) {
+  if (!int8 || !bf16 || n % 16 != 0 || key.starts_with("indexer."))
+    return false;
+  if (full)
+    return true;
+  return key.find("_shexp") == key.npos;
 }
 
-inline size_t dense_bytes(std::string_view key, bool bf16, int n, int experts, size_t bytes, bool int8) {
+inline size_t dense_bytes(std::string_view key, bool bf16, int n, int experts, size_t bytes, bool int8, bool full = false) {
   if (experts > 1 || key == "token_embd.weight")
     return 0; // expert placement is accounted separately, embedding stays on the host
-  return int8_projection(key, bf16, n, int8) ? bytes / 2 + n * sizeof(float) : bytes;
+  return int8_projection(key, bf16, n, int8, full) ? bytes / 2 + n * sizeof(float) : bytes;
 }
 
 // Split large output planes by rows. Keep indexer, small latent and

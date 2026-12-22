@@ -43,7 +43,9 @@ void check_config(const ModelConfig &cfg) {
       {"num_experts_per_tok", 10}, {"bos_token_id", 1},       {"eos_token_id", 2}};
   for (auto [key, expected] : fields)
     require(ModelConfig::need_int(c, key) == expected, std::string("unexpected ") + key);
-  require(ModelConfig::need_str(c, "base_sha256") == kBase, "unsupported text GGUF revision");
+  const std::string pfmt = ModelConfig::str_or(c, "pack_format", "");
+  if (pfmt != "nemochonk-mxfp4-v1" && pfmt != "nemochonk-iq-v1" && pfmt != "nemochonk-mixed-v1")
+    require(ModelConfig::need_str(c, "base_sha256") == kBase, "unsupported text GGUF revision");
 }
 
 TensorRole classify_name(std::string_view name) {
@@ -105,6 +107,24 @@ struct Card {
 };
 
 std::array<Card, 2> inspect(const fs::path &dir) {
+  if (fs::exists(dir / "trunk.safetensors") && !fs::exists(dir / "base.gguf")) {
+    constexpr int kMoeBlocks[] = {3,  4,  5,  7,  8,  9,  10, 12, 13, 14, 15, 17, 18, 19,
+                                  20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37};
+    for (int b : kMoeBlocks) {
+      char fn_m[64], fn_i[64], fn_x[64];
+      std::snprintf(fn_m, sizeof(fn_m), "experts-mixed-L%02d.safetensors", b);
+      std::snprintf(fn_i, sizeof(fn_i), "experts-iq-L%02d.safetensors", b);
+      std::snprintf(fn_x, sizeof(fn_x), "experts-mxfp4-L%02d.safetensors", b);
+      require(fs::exists(dir / fn_m) || fs::exists(dir / fn_i) || fs::exists(dir / fn_x),
+              std::string("missing pack file for block ") + std::to_string(b));
+    }
+    const int64_t trunk_sz = static_cast<int64_t>(fs::file_size(dir / "trunk.safetensors"));
+    require(trunk_sz > 0, "empty trunk.safetensors");
+    std::array<Card, 2> cards{};
+    cards[0] = {trunk_sz / 2, 14, 0, 1, 4};
+    cards[1] = {trunk_sz - trunk_sz / 2, 14, 0, 1, 4};
+    return cards;
+  }
   const auto base = dir / "base.gguf";
   require(fs::file_size(base) == kBaseBytes, "base.gguf size mismatch");
   char magic[4];
@@ -171,8 +191,8 @@ public:
   }
   TensorRole classify(std::string_view name) const override { return classify_name(name); }
   std::vector<std::string> validate(const model::Checkpoint &ck, std::vector<std::string> *warnings) const override {
-    if (ck.size())
-      return {"NemoChonk requires base.gguf, tensors.tsv and INT4 overlays; SafeTensors input is unsupported"};
+    if (ck.size() && !fs::exists(dir_ / "trunk.safetensors"))
+      return {"NemoChonk requires base.gguf+tensors.tsv or a nemochonk-{mxfp4,iq}-v1 pack"};
     try {
       check_config(ModelConfig::load(dir_.string()));
       inspect(dir_);
@@ -190,8 +210,8 @@ public:
 
   model::Budget budget(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     require(!ck.size(), "SafeTensors-only budget is unsupported");
-    require(p.cards == 2 && p.seqs == 1 && !p.drafter && context_supported(p.context),
-            "expected two cards, one sequence, context 1..262144 and no drafter");
+    require(p.cards == 2 && p.seqs >= 1 && p.seqs <= kMaxSlots && !p.drafter && context_supported(p.context),
+            "expected two cards, 1..8 sequences, context 1..1048576 and no drafter");
     require(std::isfinite(p.bandwidth_gbs) && p.bandwidth_gbs > 0 && std::isfinite(p.vram_gib) &&
                 std::isfinite(p.reserve_gib) && p.reserve_gib >= 0,
             "invalid device budget");
@@ -199,7 +219,8 @@ public:
     // Fixed runtime shapes. Only count live device buffers, excluding CPU
     // mappings, allocator overhead and driver state (covered by the reserve).
     constexpr int64_t gdp_state = (3 * 16896 + 24 * 128 * 64) * 4;
-    const auto kv_token = cache_bytes(p.kv_v4);
+    const KvMode kv_mode = (p.kv_v4 && p.kv_bytes == 1) ? KvMode::int4 : (p.kv_v4 ? KvMode::int8_v4 : KvMode::fp16);
+    const auto kv_token = cache_bytes(kv_mode);
     const int rows = ::xenithium::nemochonk::configured_prefill_rows();
     auto scratch = [&](int i) -> int64_t {
       const auto &c = cards_[i];
@@ -215,14 +236,17 @@ public:
     b.experts_per_card = card.gpu_moe * 512;
     b.unique_experts = 10;
     b.expert_step_bytes = card.gpu_moe * b.unique_experts * b.expert_bytes;
-    const auto kv_read = card.attention * (std::min<int64_t>(2048, p.context) * (kv_token - 256) +
-                                           (p.context > 2048 ? p.context * 256 : 0));
-    const auto state = double((20 - card.attention) * gdp_state);
+    const int64_t idx_bytes = kv_mode == KvMode::int4 ? 132 : 256;
+    const auto kv_read = card.attention * (std::min<int64_t>(2048, p.context) * (kv_token - idx_bytes) +
+                                           (p.context > 2048 ? p.context * idx_bytes : 0));
+    const auto state = double(p.seqs) * double((20 - card.attention) * gdp_state);
+    const char *kv_desc = kv_mode == KvMode::int4    ? "Rotated G64 INT4 K/V, FP8 E4M3 scaled index"
+                          : kv_mode == KvMode::int8_v4 ? "INT8 K / INT4 V, FP16 index"
+                                                       : "FP16 uncompressed cache";
     b.rows = {
         {"Dense weights", double(card.dense), double(card.dense), "BF16 matrices, FP32 parameters"},
         {"GDP state", state, state, "FP32 convolution history and recurrent state"},
-        {"KV + index keys", b.kv_bytes_per_token * p.context, double(kv_read),
-         p.kv_v4 ? "INT8 K / INT4 V, FP16 index" : "FP16 uncompressed cache"},
+        {"KV + index keys", b.kv_bytes_per_token * double(p.context) * double(p.seqs), double(kv_read), kv_desc},
         {"Scratch", double(scratch(i)), 0, "explicit native device allocations"},
     };
     double step = b.expert_step_bytes;

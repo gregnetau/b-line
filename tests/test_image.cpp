@@ -198,10 +198,86 @@ void tiff_sniff_cases() {
   }
 }
 
+// WebP through the ffmpeg fallback: a static WebP (VP8) decodes, and an animated WebP (VP8X with the animation
+// flag) decodes to its first frame -- webp_pipe cannot read an animated file (ffprobe reports 0x0), so the
+// demuxer must be picked from the VP8X flags. A static VP8X (no animation flag) stays on webp_pipe.
+// The encoders are named (libwebp writes a plain VP8 still, libwebp_anim a VP8X animation) so the fixtures do not
+// depend on which one this ffmpeg picks by default; a case whose encoder or demuxer this ffmpeg lacks is skipped
+// and says so, since webp_anim is missing from older ffmpeg builds.
+void webp_cases() {
+  u::VideoTools tools;
+  std::string why;
+  if (!u::find_video_tools("ffmpeg", tools, why)) {
+    std::printf("  webp cases: %s (skipped)\n", why.c_str());
+    return;
+  }
+  const auto make_webp = [&](const char *tag, const char *encoder, int frames, bool loop, std::string &bytes) {
+    const std::string path = (std::filesystem::temp_directory_path() / ("xen-webp-" + std::string(tag) + "-" + std::to_string(::getpid()) + ".webp")).string();
+    const std::string cmd = "'" + tools.ffmpeg + "' -nostdin -loglevel error -y -f lavfi -i testsrc2=size=24x24:rate=1 -frames:v " + std::to_string(frames) +
+                           " -c:v " + encoder + (loop ? " -loop 0" : "") + " '" + path + "'";
+    const int rc = std::system(cmd.c_str());
+    bytes = read_all(path);
+    std::filesystem::remove(path);
+    if (rc == 0 && !bytes.empty()) return true;
+    std::printf("  webp cases: %s fixture (%s) not made by this ffmpeg (skipped)\n", tag, encoder);
+    return false;
+  };
+  // whether this ffmpeg has a demuxer, from its -demuxers listing (" D  name  description" rows)
+  const auto has_demuxer = [&](const char *name) {
+    const std::string cmd = "'" + tools.ffmpeg + "' -hide_banner -demuxers 2>/dev/null";
+    FILE *f = ::popen(cmd.c_str(), "r");
+    if (!f) return false;
+    bool found = false;
+    char line[512];
+    while (std::fgets(line, sizeof line, f)) {
+      std::istringstream row(line);
+      std::string flags, n;
+      if (row >> flags >> n && flags.find('D') != std::string::npos && n == name) found = true;
+    }
+    ::pclose(f);
+    return found;
+  };
+  const auto decodes_24 = [&](const std::string &bytes, const char *what) {
+    u::Image im;
+    std::string err;
+    CHECK(u::decode_image_ffmpeg(bytes, tools, 60, im, err), "%s decodes through the fallback (%s)", what, err.c_str());
+    CHECK(im.w == 24 && im.h == 24, "%s size %dx%d, want 24x24", what, im.w, im.h);
+  };
+  std::string static_webp;
+  if (make_webp("static", "libwebp", 1, false, static_webp)) {
+    CHECK(static_webp.size() >= 16 && static_webp.compare(8, 4, "WEBP") == 0, "static webp has the RIFF/WEBP header");
+    decodes_24(static_webp, "static WebP");
+    if (static_webp.size() >= 16 && static_webp.compare(12, 4, "VP8X") != 0) {
+      std::string vp8x = static_webp.substr(0, 12);
+      const uint32_t riff = static_cast<uint8_t>(static_webp[4]) | (static_cast<uint32_t>(static_cast<uint8_t>(static_webp[5])) << 8) |
+                           (static_cast<uint32_t>(static_cast<uint8_t>(static_webp[6])) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(static_webp[7])) << 24);
+      const uint32_t grown = riff + 18;  // the inserted VP8X chunk: 8 header + 10 data bytes
+      vp8x[4] = static_cast<char>(grown & 0xFF);
+      vp8x[5] = static_cast<char>((grown >> 8) & 0xFF);
+      vp8x[6] = static_cast<char>((grown >> 16) & 0xFF);
+      vp8x[7] = static_cast<char>((grown >> 24) & 0xFF);
+      vp8x += "VP8X";
+      vp8x += std::string({char(10), char(0), char(0), char(0)});
+      vp8x += std::string({char(0x10), char(0), char(0), char(0), char(23), char(0), char(0), char(23), char(0), char(0)});  // flags, reserved, canvas 24x24 (24-bit w-1, h-1)
+      vp8x += static_webp.substr(12);
+      decodes_24(vp8x, "static VP8X WebP");
+    }
+  }
+  std::string animated_webp;
+  if (!has_demuxer("webp_anim")) {
+    std::printf("  webp cases: this ffmpeg has no webp_anim demuxer, animated case (skipped)\n");
+  } else if (make_webp("animated", "libwebp_anim", 3, true, animated_webp)) {
+    CHECK(animated_webp.size() >= 21 && animated_webp.compare(12, 4, "VP8X") == 0 && (static_cast<uint8_t>(animated_webp[20]) & 0x02) != 0,
+          "animated webp is a VP8X with the animation flag");
+    decodes_24(animated_webp, "animated WebP");
+  }
+}
+
 int main(int argc, char **argv) {
   base64_cases();
   golden_cases(argc > 1 ? argv[1] : XENITHIUM_SOURCE_DIR "/tests/data/vision");
   ffmpeg_image_cases();
+  webp_cases();
   tiff_sniff_cases();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

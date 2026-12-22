@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -218,9 +219,15 @@ HcEvents hc_mixer_rows(sycl::queue &q, const HcShape &s, int m, HcState &st, con
   return e;
 }
 
+sycl::event hc_sum_silu_esimd(sycl::queue &q, const HcShape &s, int m, int n, int ks, const float *partials, const float *scale, float *lora,
+                              hc_bf16 *out);
+
 // pf_splitk_sum + hc_silu in one launch (the same operations per element: bit-identical).
 sycl::event hc_sum_silu(sycl::queue &q, const HcShape &s, int m, int n, int ks, const float *partials, const float *scale, float *lora,
                         hc_bf16 *out) {
+  const char *e = std::getenv("XEN_QWEN4_HC_ESIMD");
+  if ((!e || !*e || (std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0)) && n % 16 == 0 && s.lowrank % 16 == 0)
+    return hc_sum_silu_esimd(q, s, m, n, ks, partials, scale, lora, out);
   const int R = s.lowrank, S = s.streams;
   const size_t pstride = static_cast<size_t>(m) * n;
   return q.parallel_for<HcSumSilu>(sycl::range<1>(static_cast<size_t>(m) * n), [=](sycl::id<1> id) {

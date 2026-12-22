@@ -12,7 +12,8 @@ enum class Slot {
   shared_ff, dense_ff,
   att_query, att_key, att_value, att_result, att_index_key, att_normal, att_index_query, att_head_weights, att_selected,
   converted, plane, gdp_plane, qkv, decay, beta, gate, result,
-  ranks, partials, bins, pre, hidden, values, ids, input, dense_a8, dense_scales, expert_a8, expert_scales, gram, count
+  ranks, partials, bins, pre, hidden, values, ids, input, dense_a8, dense_scales, expert_a8, expert_scales, gram,
+  gdp_conv_out, count
 };
 struct StageScratch {
   sycl::queue &queue;

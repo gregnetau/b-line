@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <format>
 #include <memory>
@@ -168,7 +169,16 @@ ModelOptions model_options(const serve::Options &o, bool flint) {
   // a prefill call of <= prefill_short rows (1-16) runs its int4 GEMMs on the decode kernels (W4A16, decode's k split)
   mo.prefill_short = o.prefill_short;
   // the prefill two-card sums (split and rows wires, the drafters' too) on bf16 partials
+  auto env_default_on = [](const char *name) {
+    const char *e = std::getenv(name);
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0;
+  };
   mo.prefill_wire_bf16 = o.prefill_wire != "fp32";  // auto = bf16
+  // v1.4.5 Wave-3: Level-Zero BCS 3-stage INT8-g32 prefill AllReduce (TP2, XEN_QWEN35_BCS_PREFILL=0 disables)
+  // and zero-VRAM lossless context copy lookup (--copy-lookup 1).
+  mo.prefill_bcs = cards_of(o) == 2 && o.prefill_wire == "auto" && env_default_on("XEN_QWEN35_BCS_PREFILL");
+  mo.copy_lookup = o.copy_lookup != 0;
   mo.yarn_tiers = o.yarn_tiers == "on";
   mo.head_w4 = !flint && o.lm_head != "int8";  // lm_head.qweight (arch flint: its lm_head as loaded)
   mo.head_rescore = !flint && o.lm_head == "int4-rescore" ? o.lm_head_tiles : 0;
@@ -179,6 +189,11 @@ ModelOptions model_options(const serve::Options &o, bool flint) {
   mo.prefill_select = o.prefill_select;
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + block_drafter_dir_problem(o.drafter_model));
+    try {
+      (void)DFlashConfig::load(o.drafter_model, o.seg_rows >= 16 ? 16 : 8);
+    } catch (const std::exception &e) {
+      throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + e.what());
+    }
     mo.dflash_dir = o.drafter_model;
     mo.dflash_ctx_defer = o.drafter_defer;
     mo.dflash_conf_cut = o.drafter_cut;
@@ -405,7 +420,13 @@ class Backend final : public serve::Backend {
     model_ = std::make_unique<Model>(*fab_, o_.model_dir, mo);
     StepOptions so;
     so.wire_bf16 = o_.wire == "bf16";
-    so.wire_i8 = o_.wire == "int8";  // opt-in: a numerics change
+    // v1.4.5 Wave-3: INT8-g32 decode wire on TP2 qwen35 (XEN_QWEN35_WIRE_I8=0 disables; --wire fp32 stays exact).
+    const bool wire_i8_env = []() {
+      const char *e = std::getenv("XEN_QWEN35_WIRE_I8");
+      if (!e || !*e) return true;
+      return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0;
+    }();
+    so.wire_i8 = o_.wire == "int8" || (arch_id == "qwen35" && cards_of(o_) == 2 && o_.wire == "bf16" && wire_i8_env);
     so.w4_items = o_.w4_items;
     so.graphs = o_.graphs;  // arch flint: decode step graphs (--graphs, XEN_GRAPHS)
     // the decode attention numerics, as the prefill names (fast on the int8 KV = hi + lo q codes)
@@ -419,6 +440,15 @@ class Backend final : public serve::Backend {
       throw serve::OptionError(std::string("--decode-w4 a8: ") + e.what());
     }
     log_load();
+    // PR #82: --kv-spill-dir / --kv-spill-gib Tier-2 KV spill (non-fatal if directory unavailable).
+    if (!o_.kv_spill_dir.empty()) {
+      std::string serr;
+      const uint64_t cap = o_.kv_spill_gib > 0.0 ? static_cast<uint64_t>(o_.kv_spill_gib * 1073741824.0) : 0ULL;
+      if (model_->spill_init(o_.kv_spill_dir, cap, &serr))
+        std::fprintf(stderr, "server: Tier-2 KV spill on: %s (%s)\n", model_->spill_dir().c_str(), serr.c_str());
+      else
+        std::fprintf(stderr, "server: Tier-2 KV spill OFF (%s): the prefix cache's RAM tier is the only tier\n", serr.c_str());
+    }
     if (vp.on) {  // the tower after the model (an auto KV pool is sized from the VRAM left after it, start())
       vis_ = serve::load_vision(*fab_, o_, vp, model_->config().vocab);
       model_->set_vision(vis_.get());

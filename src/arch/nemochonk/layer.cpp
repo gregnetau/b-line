@@ -6,7 +6,7 @@ namespace xenithium::nemochonk {
 using bf = sycl::ext::oneapi::bfloat16;
 bf *Layer::cast_input(const float *x, int rows, int k) {
   if (!converted)
-    converted = id == 40 ? alloc<bf>(4 * 12288) : work<bf>(Slot::converted, capacity * 12288);
+    converted = id == 40 ? alloc<bf>(8 * 12288) : work<bf>(Slot::converted, capacity * 12288);
   auto a = converted;
   record(q.parallel_for(sycl::range<1>(rows * k), [=](sycl::id<1> i) { a[i] = bf(x[i]); }), "cast");
   return a;
@@ -96,6 +96,32 @@ void Layer::mv(const std::string &key, const float *x, float *y, int rows) {
   const int n = t.n, k = t.k;
   if (t.bf16 && n % 16 == 0) {
     project(key, cast_input(x, rows, k), y, rows);
+    return;
+  }
+  if (t.bf16 && n % 16 != 0 && k % 128 == 0 && pad_out) {
+    // The scalar FMA kernel used full-precision activations; split the activation into
+    // two bf16 planes (a = ah + al) so the padded bf16 GEMM keeps ~16-bit accuracy.
+    const int np = (n + 15) / 16 * 16;
+    auto *ah = cast_input(x, rows, k);
+    auto *al = pad_lo;
+    const float *xf = x;
+    auto split = q.parallel_for(sycl::range<1>(size_t(rows) * k), [=](sycl::id<1> i) {
+      al[i] = bf(float(xf[i]) - float(ah[i]));
+    });
+    float *p1 = pad_out, *p2 = pad_out + size_t(capacity) * pad_cols;
+    auto ev = gemm(rows, ah, t.data, nullptr, np, k, p1);
+    auto ev2 = gemm(rows, al, t.data, nullptr, np, k, p2);
+    if (events) {
+      events->add(split, key);
+      events->add(ev, key);
+      events->add(ev2, key);
+    }
+    auto copy = q.parallel_for(sycl::range<1>(size_t(rows) * n), [=](sycl::id<1> i) {
+      const int r = i[0] / n, c = i[0] % n;
+      y[i] = p1[r * np + c] + p2[r * np + c];
+    });
+    if (events)
+      events->add(copy, key);
     return;
   }
   // Route scores and the small projections with <16 or unaligned outputs.

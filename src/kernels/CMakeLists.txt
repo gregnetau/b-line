@@ -11,14 +11,15 @@ xenithium_kernel_family(gemm
   XL      w4a16_rows.cpp onednn_pf.cpp
   REF     lora_ref.cpp)
 xenithium_kernel_family(attention
-  SOURCES gqa.cpp gqa_sel.cpp qsa.cpp qsa_pf2.cpp kv_copy.cpp
-  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf.cpp qsa_pf2_xl.cpp
+  SOURCES gqa.cpp gqa_sel.cpp qsa.cpp qsa_pf2.cpp kv_copy.cpp nemo_dsa_i4_s8.cpp
+  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf.cpp qsa_pf2_xl.cpp nemo_dsa_xmx.cpp
   REF     qsa_ref.cpp)
 xenithium_kernel_family(linear_attention
   SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp
-  XL      gdn_scan.cpp gdn_core16.cpp)
+  XL      gdn_scan.cpp gdn_core16.cpp nemo_gdp_xmx.cpp)
 xenithium_kernel_family(moe
-  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp
+  # moe_rows_gu_split.cpp stays at 128 GRF: its 64-thread work-group is a whole Xe core's threads at 128 GRF (none at 256)
+  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_rows_gu_split.cpp
   XL      moe_rows_gu.cpp moe_aff_rows.cpp
   REF     moe_cpu.cpp)
 xenithium_kernel_family(residual

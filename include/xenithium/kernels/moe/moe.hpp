@@ -233,6 +233,8 @@ struct MoeWire {
   // bf16(bf16(own) + bf16(peer)) and TP4 writes bf16((bf16(p0) + bf16(p1)) + (bf16(p2) + bf16(p3))) with all adds in
   // fp32: bit-identical across quad, owner mailbox, owner copy, and host-staged. A numerics change (KL-gated); false = fp32.
   bool bf16 = false;
+  // INT8-g32 wire (rules over bf16 on TP2 and non-owner TP4): 72 B per 64 cols vs 256 B fp32 / 128 B bf16.
+  bool i8 = false;
   uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles)
 };
 size_t moe_wire_words(const MoeShape &s);

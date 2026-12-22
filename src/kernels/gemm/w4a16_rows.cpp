@@ -41,6 +41,11 @@
 #include "common/exp_cw.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include <atomic>
+#include <mutex>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/tile/rot_quant.hpp"  // rot_block<128> (w4_rotate_rows)
 
@@ -1722,6 +1727,51 @@ void w4_clear_rotated(const uint8_t *w_packed) {
   std::lock_guard<std::mutex> lock(g_rot_mu);
   g_rot.erase(w_packed);
   g_rot_any.store(!g_rot.empty(), std::memory_order_release);
+}
+
+namespace {
+std::mutex g_w4_cache_mu;
+std::unordered_set<const uint8_t *> g_w4_cached;
+std::atomic<bool> g_w4_cached_any{false};
+std::vector<std::pair<sycl::device, bool>> g_w4_igpu;
+std::atomic<bool> g_w4_igpu_any{false};
+}  // namespace
+
+void w4_set_cached(const uint8_t *w_packed) {
+  if (!w_packed) return;
+  std::lock_guard<std::mutex> lk(g_w4_cache_mu);
+  g_w4_cached.insert(w_packed);
+  g_w4_cached_any.store(true, std::memory_order_release);
+}
+void w4_clear_cached(const uint8_t *w_packed) {
+  if (!w_packed) return;
+  std::lock_guard<std::mutex> lk(g_w4_cache_mu);
+  g_w4_cached.erase(w_packed);
+  g_w4_cached_any.store(!g_w4_cached.empty(), std::memory_order_release);
+}
+bool w4_is_cached(const uint8_t *w_packed) {
+  if (!w_packed || !g_w4_cached_any.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> lk(g_w4_cache_mu);
+  return g_w4_cached.count(w_packed) != 0;
+}
+void w4_set_device_integrated(const sycl::device &d, bool integrated) {
+  std::lock_guard<std::mutex> lk(g_w4_cache_mu);
+  bool updated = false;
+  for (auto &kv : g_w4_igpu) {
+    if (kv.first == d) { kv.second = integrated; updated = true; break; }
+  }
+  if (!updated && g_w4_igpu.size() < 64) g_w4_igpu.emplace_back(d, integrated);
+  bool any_igpu = false;
+  for (const auto &kv : g_w4_igpu) any_igpu = any_igpu || kv.second;
+  g_w4_igpu_any.store(any_igpu, std::memory_order_release);
+}
+bool w4_device_integrated(const sycl::device &d) {
+  if (!g_w4_igpu_any.load(std::memory_order_acquire))
+    return d.has(sycl::aspect::ext_oneapi_is_integrated_gpu);
+  std::lock_guard<std::mutex> lk(g_w4_cache_mu);
+  for (const auto &kv : g_w4_igpu)
+    if (kv.first == d) return kv.second;
+  return d.has(sycl::aspect::ext_oneapi_is_integrated_gpu);
 }
 
 bool w4_rotated(const uint8_t *w_packed) {

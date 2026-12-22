@@ -686,9 +686,19 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   const bool timers = cfg_.step_timers;
   // XEN_VERIFY_FETCH: the verify queues its picks and candidates (the T the code below asks for) behind the
   // step graph, one host wait instead of three
+  bool gpu_sample_ok = false;
+  if (host && m_.device_sample()) {
+    gpu_sample_ok = true;
+    for (int k = 0; k < N && gpu_sample_ok; ++k) {
+      const Req &r = *active_[dec[static_cast<size_t>(k)]];
+      if (!r.host) continue;
+      if (!r.sampler || r.constraint || r.params.logprobs >= 0 || !r.sampler->gpu_sample_ok())
+        gpu_sample_ok = false;
+    }
+  }
   if (cfg_.verify_fetch) {
     int T = 0;
-    if (host) {
+    if (host && !gpu_sample_ok) {
       std::vector<const Req *> hr;
       for (int k = 0; k < N; ++k) hr.push_back(active_[dec[static_cast<size_t>(k)]].get());
       T = cands_for(hr);
@@ -701,10 +711,46 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<int32_t> dev(static_cast<size_t>(rows));
   m_.picks(rows, dev.data());
   const auto t_pk = timers ? clock::now() : t_step;
+  // Direct GPU sampling fast path for spec_step (no constraints/logprobs/penalties).
+  bool gpu_sampled = false;
+  if (gpu_sample_ok) {
+    if (true) {
+      std::vector<StepModel::GpuSampleReq> greqs(static_cast<size_t>(rows));
+      for (auto &g : greqs) g.temperature = 0.0f;
+      for (int k = 0; k < N; ++k) {
+        const Req &r = *active_[dec[static_cast<size_t>(k)]];
+        const int rk = rr[static_cast<size_t>(k)];
+        for (int j = 0; j < rk; ++j) {
+          const size_t idx = static_cast<size_t>(off[static_cast<size_t>(k)] + j);
+          if (idx >= static_cast<size_t>(rows)) continue;
+          auto &g = greqs[idx];
+          if (!r.host || !r.sampler) {
+            g.temperature = 0.0f;
+          } else {
+            const auto &sp = r.sampler->params();
+            g.temperature = sp.temperature;
+            g.top_p = sp.top_p;
+            g.top_k = sp.top_k;
+            g.min_p = sp.min_p;
+            uint64_t depth_j = static_cast<uint64_t>(j);
+            if (is_tree[static_cast<size_t>(k)]) {
+              uint64_t d = 0;
+              for (int x = j; x > 0 && d < static_cast<uint64_t>(rk); x = r.tree[static_cast<size_t>(x)]) ++d;
+              depth_j = d;
+            }
+            g.rng_key = r.sampler->key();
+            g.rng_pos = r.sampler->n_out() + depth_j;
+            g.coupled = r.sampler->coupled();
+          }
+        }
+      }
+      gpu_sampled = m_.sample_gpu(rows, greqs.data(), dev.data());
+    }
+  }
   // when every host request reads only its top_k, each row's candidates (both cards' top T tiles) instead of the
   // whole rows; cn = candidates per row, 0 = full rows in logits_
   int cn = 0;
-  if (host) {
+  if (host && !gpu_sampled) {
     std::vector<const Req *> hr;
     for (int k = 0; k < N; ++k) hr.push_back(active_[dec[static_cast<size_t>(k)]].get());
     if (const int T = cands_for(hr); T > 0) cn = m_.logits_cands(rows, T, cand_ids_, cand_vals_);
@@ -765,7 +811,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       if (lp_ready[static_cast<size_t>(k)]) Sampler::raw_logprob_stats(row, m_.vocab(), r.params.logprobs, r.prep_lp[static_cast<size_t>(j)]);
     });
   };
-  if (host && (rows > N || cn > 0)) prepare_all();
+  if (host && !gpu_sampled && (rows > N || cn > 0)) prepare_all();
   if (cn > 0) {  // a kept set left empty (every candidate -inf) is decided on the full row: fetch it and prepare again
     bool empty = false;
     for (int k = 0; k < N && !empty; ++k) {
@@ -811,7 +857,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       for (int j = 0;;) {
         const size_t row_i = static_cast<size_t>(off[k]) + static_cast<size_t>(j);
         int32_t tok = dev[row_i];
-        if (r.sampler) {  // the sampler's draw at this row (prepared along the row's path)
+        if (r.sampler && !gpu_sampled) {  // the sampler's draw at this row (prepared along the row's path)
           const float *srow = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
           tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], srow, m_.vocab(), -1) : r.sampler->speculate(srow, m_.vocab(), -1);
         }
@@ -852,7 +898,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       const float *row = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;  // candidates = prepared rows
       const int32_t draft = j + 1 < rk ? t[j + 1] : -1;
       int32_t tok = dev[row_i];
-      if (r.sampler)
+      if (r.sampler && !gpu_sampled)
         tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], row, m_.vocab(), draft)
                           : r.sampler->speculate(row, m_.vocab(), draft, r.constraint ? r.constraint->allowed() : nullptr);
       const bool forced = think_pending(r);  // an armed thinking close takes this row
@@ -2923,14 +2969,23 @@ void BatchEngine::loop() {
         if (r.prefilled == r.prompt.size()) {  // the prompt's last row gives the first token
           Event e;
           e.id = r.id;
+          bool gpu_pf_sampled = false;
+          int32_t gpu_pf_tok = -1;
+          if (!pre && r.host && m_.device_sample() && !r.constraint && r.params.logprobs < 0 && r.sampler &&
+              r.sampler->gpu_sample_ok()) {
+            const auto &sp = r.sampler->params();
+            StepModel::GpuSampleReq greq{sp.temperature, sp.top_p, sp.top_k, sp.min_p,
+                                         r.sampler->key(), r.sampler->n_out(), r.sampler->coupled()};
+            gpu_pf_sampled = m_.prefill_sample_gpu(greq, gpu_pf_tok);
+          }
           std::vector<float> row;
           if (pre) row = std::move(pre->row);
-          else if (r.host) m_.prefill_logits(row);
+          else if (r.host && !gpu_pf_sampled) m_.prefill_logits(row);
           std::vector<Pick> pk(1);
           pk[0].r = &r;
-          pk[0].row = r.host ? row.data() : nullptr;
-          pk[0].tok = pre ? pre->tok : m_.prefill_pick();  // greedy requests keep the device's pick (a sampler overrides it)
-          if (r.host) sample_rows(pk);
+          pk[0].row = (r.host && !gpu_pf_sampled) ? row.data() : nullptr;
+          pk[0].tok = gpu_pf_sampled ? gpu_pf_tok : (pre ? pre->tok : m_.prefill_pick());  // greedy requests keep the device's pick
+          if (r.host && !gpu_pf_sampled) sample_rows(pk);
           else if (pre && pre->has_lp) {
             pk[0].lp = std::move(pre->lp);
             pk[0].has_lp = true;
@@ -3355,7 +3410,8 @@ void BatchEngine::loop() {
       }
       if (burst_skip) dec.clear();  // burst admission: the next prefill call goes first (BatchConfig::pf_burst_min)
       if (!dec.empty()) dec = kv_ensure(dec, done);  // the step's pages (a shared pool may preempt)
-      if (!dec.empty() && m_.draft_depth(1) > 0) {
+      const bool copy_spec = cfg_.copy_lookup && dec.size() == 1 && m_.lookup_seg_rows_max() > 1;
+      if (!dec.empty() && (m_.draft_depth(1) > 0 || copy_spec)) {
         const auto t0 = clock::now();
         const uint64_t gen0 = gen_add;
         spec_step(dec, done, gen_add);
@@ -3367,6 +3423,12 @@ void BatchEngine::loop() {
           std::fprintf(stderr, "spec-step at %.1f seqs %zu tokens %llu took %.1f ms\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(),
                        dec.size(), static_cast<unsigned long long>(gen_add - gen0), step_ms_.back());
       } else if (!dec.empty()) {
+        if (cfg_.copy_lookup && m_.draft_depth(1) == 0) {
+          for (size_t i : dec) {
+            active_[i]->drafts.clear();
+            active_[i]->lk_used = false;
+          }
+        }
         std::vector<int> slots;
         std::vector<int32_t> toks;
         bool host = false;
@@ -3384,8 +3446,40 @@ void BatchEngine::loop() {
         if (step_log)
           std::fprintf(stderr, "step at %.1f rows %d took %.1f ms\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), rows,
                        dsec(clock::now() - t0).count() * 1e3);
+        bool gpu_sampled = false;
+        if (host && m_.device_sample()) {
+          bool all_ok = true;
+          for (size_t i : dec) {
+            const Req &r = *active_[i];
+            if (!r.host) continue;
+            if (!r.sampler || r.constraint || r.params.logprobs >= 0 || !r.sampler->gpu_sample_ok()) {
+              all_ok = false;
+              break;
+            }
+          }
+          if (all_ok) {
+            std::vector<StepModel::GpuSampleReq> greqs(static_cast<size_t>(rows));
+            for (int k = 0; k < rows; ++k) {
+              const Req &r = *active_[dec[static_cast<size_t>(k)]];
+              auto &g = greqs[static_cast<size_t>(k)];
+              if (!r.host || !r.sampler) {
+                g.temperature = 0.0f;
+              } else {
+                const auto &sp = r.sampler->params();
+                g.temperature = sp.temperature;
+                g.top_p = sp.top_p;
+                g.top_k = sp.top_k;
+                g.min_p = sp.min_p;
+                g.rng_key = r.sampler->key();
+                g.rng_pos = r.sampler->n_out();
+                g.coupled = r.sampler->coupled();
+              }
+            }
+            gpu_sampled = m_.sample_gpu(rows, greqs.data(), dev.data());
+          }
+        }
         int cn = 0;  // candidate rows (cands_for), 0 = full rows
-        if (host) {
+        if (host && !gpu_sampled) {
           std::vector<const Req *> hr;
           for (size_t i : dec) hr.push_back(active_[i].get());
           if (const int T = cands_for(hr); T > 0) cn = m_.logits_cands(rows, T, cand_ids_, cand_vals_);
@@ -3397,17 +3491,19 @@ void BatchEngine::loop() {
           Pick &p = pk[static_cast<size_t>(k)];
           p.r = active_[dec[static_cast<size_t>(k)]].get();
           p.tok = dev[static_cast<size_t>(k)];
-          if (p.r->host && cn > 0) {
+          if (!gpu_sampled && p.r->host && cn > 0) {
             p.cid = cand_ids_.data() + static_cast<size_t>(k) * cn;
             p.cval = cand_vals_.data() + static_cast<size_t>(k) * cn;
             p.cn = cn;
-          } else if (p.r->host) {
+          } else if (!gpu_sampled && p.r->host) {
             p.row = logits_.data() + static_cast<size_t>(k) * static_cast<size_t>(m_.vocab());
           }
         }
-        for (auto &p : pk)
-          if (p.r->host) hp.push_back(std::move(p));
-        sample_rows(hp);
+        if (!gpu_sampled) {
+          for (auto &p : pk)
+            if (p.r->host) hp.push_back(std::move(p));
+          sample_rows(hp);
+        }
         if (cn > 0 && std::any_of(hp.begin(), hp.end(), [](const Pick &p) { return p.tok < 0; })) {
           // a kept set left empty (every candidate -inf, nothing drawn): those rows on the full row (sample())
           m_.logits(rows, logits_);
@@ -3427,8 +3523,10 @@ void BatchEngine::loop() {
           sample_rows(again);
           for (size_t i = 0; i < at.size(); ++i) hp[at[i]] = std::move(again[i]);
         }
-        for (size_t k = 0, h = 0; k < pk.size(); ++k)
-          if (pk[k].r->host) pk[k] = std::move(hp[h++]);
+        if (!gpu_sampled) {
+          for (size_t k = 0, h = 0; k < pk.size(); ++k)
+            if (pk[k].r->host) pk[k] = std::move(hp[h++]);
+        }
         {  // device logprobs of the greedy rows that want them, and of the sampled candidate rows' draws
           std::vector<const Req *> lr(pk.size(), nullptr);
           std::vector<int32_t> lt(dev);

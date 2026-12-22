@@ -81,6 +81,9 @@ class EngineModel final : public core::StepModel {
   void step(const std::vector<int> &slots, const int32_t *tokens) override;
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override;
+  bool device_sample() const override;
+  bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override;
+  bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override;
   int cand_tiles() const override;
   void fetch_after_verify(int T) override;
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override;

@@ -413,6 +413,10 @@ void video_cases(const std::string &gold, const std::string &model_dir, const st
 // an image's ids reads the rows the tower wrote, the same rows on every card, and a card past the store is refused
 // (a pointer read past the store's list would fault on the card).
 void store_cases(const std::string &model_dir) {
+  if (!std::ifstream(model_dir + "/config.json")) {  // like the tower and video cases without their goldens
+    std::printf("[SKIP] no model in %s (the image-store cases need a vision checkpoint)\n", model_dir.c_str());
+    return;
+  }
   const auto cfg = m::ModelConfig::load(model_dir);
   const m::VisionConfig vc = m::VisionConfig::parse(cfg);
   if (!vc.present) return;

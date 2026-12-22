@@ -23,12 +23,16 @@ int qsa_pf_xmx_mode();
 // sel / sel_n: the rows' selected blocks; part: the partials (qsa.hpp QsaScratch::part).
 sycl::event qsa_attn_pf_xmx(sycl::queue &q, QsaKv kv, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                             const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part);
-// The second form (int8 K only: int8-v4 / int8-v4h), the same arguments and partials. ipv: P V on u8 x s4 DPAS (P a
-// 24-bit code, V's int4 codes as stored) instead of bf16 DPAS on widened V (XEN_QSA_PF_XMX=3).
+// The second form (int8 K: int8-v4 / int8-v4h when v8 == false, int8 when v8 == true), the same arguments and
+// partials. ipv: P V on integer XMX DPAS (u8 x s4 for int8-v4, u8 x s8 for int8) instead of bf16 DPAS (XEN_QSA_PF_XMX=3).
 sycl::event qsa_attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
-                         const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part, bool ipv = false);
+                         const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part, bool ipv = false, bool v8 = false);
 // The same from the 256-GRF device library (XEN_QSA_PF_GRF=256 routes qsa_attn_pf2 here).
 sycl::event qsa_attn_pf2_xl(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
-                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part, bool ipv = false);
+                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part, bool ipv = false, bool v8 = false);
+// 2D-tiled 256-GRF prefill indexer scorer (64 query rows x 16 pooled keys per tile, bit-exact with QsaScoreK<false>),
+// optionally emitting per-16-key tile maxima tm[rows][tm_stride] for exact tile-pruned top-k selection.
+sycl::event qsa_score_rows_xl(sycl::queue &q, int rows, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
+                              int blk_bound, const qsa_bf16 *iq, int stride, uint32_t *out, uint32_t *tm, int tm_stride);
 
 }  // namespace xenithium::kernels

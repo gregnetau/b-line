@@ -340,9 +340,130 @@ sycl::event project_tile(sycl::queue &q, Matrix w, const int *ids, const int *bi
       });
 }
 
+// Call-major grouped prefill kernel for 16-row bins: each work item owns a (bin, 16-column
+// tile, k part). Every 16-k call widens its INT4 block once and feeds two 8-row DPAS
+// chains: the packed weights are widened once per bin instead of once per 8-row chunk,
+// and the live rows of the bin pick the chain shape (R = 8 / 10 / 12 / 16) so a 10-route
+// bin computes no more rows than its live routes. A rows are gathered by the bin's route
+// slots (latent F32 or hidden BF16); results are stored back to the same slots.
+template <bool Up>
+sycl::event project_call16(sycl::queue &q, Matrix w, const int *ids, const int *bins, int rows, const float *latent,
+                           const bf16 *hidden, float *out) {
+  constexpr int n = Up ? kHidden : kLatent, k = Up ? kLatent : kHidden;
+  constexpr int tiles = n / kWidth, groups = k / kGroup, Bin = 16;
+  constexpr int ks0 = kernels::w4a16_ksplit_for(n, k, kernels::kW4MinWorkItems);
+  constexpr int split = (ks0 > 0 && groups % ks0 == 0) ? ks0 : ((ks0 > 1 && groups % (ks0 / 2) == 0) ? ks0 / 2 : 1);
+  const int routes = rows * kRoutes, owners = kExperts;
+  const int limit = std::min(routes, routes / Bin + owners);
+  return q.parallel_for(
+      sycl::nd_range<1>(static_cast<size_t>(limit) * tiles * split, split),
+      [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        esimd::slm_init<split * Bin * kWidth * sizeof(float)>();
+        const int idx = static_cast<int>(it.get_group(0)), tile = idx % tiles, bin = idx / tiles;
+        if (bin >= bins[0])
+          return;
+        const int part = static_cast<int>(it.get_local_id(0));
+        const int *slots = bins + 1 + bin * Bin;
+        if (slots[0] < 0)
+          return;
+        const size_t e = ids[slots[0]];
+        int live = 0;
+        while (live < Bin && slots[live] >= 0)
+          ++live;
+        auto run = [&]<int R>() SYCL_ESIMD_FUNCTION {
+          constexpr int R2 = R - 8;
+          esimd::simd<float, R * kWidth> acc(0.f);
+          for (int g = part * groups / split; g < (part + 1) * groups / split; ++g) {
+            const auto raw = kernels::w4::load_block(w.codes + e * kCodes + (g * tiles + tile) * kernels::kW4BlockBytes);
+            const esimd::simd<float, kWidth> scale =
+                esimd::block_load<sycl::half, kWidth>(w.scales + e * kScales + g * n + tile * kWidth);
+            esimd::simd<float, 8 * kWidth> s0(0.f);
+            esimd::simd<float, (R2 > 0 ? R2 : 1) * kWidth> s1(0.f);
+            for (int j = 0; j < kernels::w4::kCalls; ++j) {
+              const auto b = kernels::w4::call_codes(raw, j);
+              const int kk = g * kGroup + j * kernels::w4::kKPerCall;
+              esimd::simd<bf16, 8 * kernels::w4::kKPerCall> a0;
+#pragma unroll
+              for (int r = 0; r < 8; ++r) {
+                const int slot = slots[r];
+                const int route = slot < 0 ? slots[0] : slot;
+                if constexpr (Up)
+                  a0.template select<kernels::w4::kKPerCall, 1>(r * kernels::w4::kKPerCall) =
+                      esimd::simd<bf16, kernels::w4::kKPerCall>(
+                          esimd::block_load<float, kernels::w4::kKPerCall>(latent + (route / kRoutes) * k + kk));
+                else
+                  a0.template select<kernels::w4::kKPerCall, 1>(r * kernels::w4::kKPerCall) =
+                      esimd::block_load<bf16, kernels::w4::kKPerCall>(hidden + route * k + kk);
+              }
+              s0 = kernels::w4::xmx::dpas<8, 8, float, float, bf16, bf16>(s0, b, a0);
+              if constexpr (R2 > 0) {
+                esimd::simd<bf16, R2 * kernels::w4::kKPerCall> a1;
+#pragma unroll
+                for (int r = 0; r < R2; ++r) {
+                  const int slot = slots[8 + r];
+                  const int route = slot < 0 ? slots[0] : slot;
+                  if constexpr (Up)
+                    a1.template select<kernels::w4::kKPerCall, 1>(r * kernels::w4::kKPerCall) =
+                        esimd::simd<bf16, kernels::w4::kKPerCall>(
+                            esimd::block_load<float, kernels::w4::kKPerCall>(latent + (route / kRoutes) * k + kk));
+                  else
+                    a1.template select<kernels::w4::kKPerCall, 1>(r * kernels::w4::kKPerCall) =
+                        esimd::block_load<bf16, kernels::w4::kKPerCall>(hidden + route * k + kk);
+                }
+                s1 = kernels::w4::xmx::dpas<8, R2, float, float, bf16, bf16>(s1, b, a1);
+              }
+            }
+#pragma unroll
+            for (int row = 0; row < 8; ++row)
+              acc.template select<kWidth, 1>(row * kWidth) += s0.template select<kWidth, 1>(row * kWidth) * scale;
+            if constexpr (R2 > 0) {
+#pragma unroll
+              for (int row = 0; row < R2; ++row)
+                acc.template select<kWidth, 1>((8 + row) * kWidth) += s1.template select<kWidth, 1>(row * kWidth) * scale;
+            }
+          }
+          if constexpr (split == 1) {
+            for (int row = 0; row < R; ++row) {
+              const int slot = slots[row];
+              if (slot >= 0) {
+                const esimd::simd<float, kWidth> o = acc.template select<kWidth, 1>(row * kWidth);
+                o.copy_to(out + static_cast<size_t>(slot) * n + tile * kWidth);
+              }
+            }
+          } else {
+            esimd::slm_block_store<float, R * kWidth>(static_cast<uint32_t>(part * R * kWidth * sizeof(float)), acc);
+            esimd::barrier();
+            for (int row = part; row < R; row += split) {
+              const int slot = slots[row];
+              if (slot < 0)
+                continue;
+              esimd::simd<float, kWidth> sum(0.f);
+#pragma unroll
+              for (int p = 0; p < split; ++p)
+                sum += esimd::slm_block_load<float, kWidth>(
+                    static_cast<uint32_t>((p * R * kWidth + row * kWidth) * sizeof(float)));
+              sum.copy_to(out + static_cast<size_t>(slot) * n + tile * kWidth);
+            }
+          }
+        };
+        if (live <= 8)
+          run.template operator()<8>();
+        else if (live <= 10)
+          run.template operator()<10>();
+        else if (live <= 12)
+          run.template operator()<12>();
+        else
+          run.template operator()<16>();
+      });
+}
+
 template <bool Up, bool Tiered, bool Shard = false, bool Whole = false>
 sycl::event project_bins(int width, sycl::queue &q, Matrix w, const int *ids, const int *bins, int rows,
                          const float *latent, const bf16 *hidden, float *out) {
+  if constexpr (!Shard && !Whole) {
+    if (width == 16)
+      return project_call16<Up>(q, w, ids, bins, rows, latent, hidden, out);
+  }
   if (width == 32)
     return project_tile<32, Up, true, Shard, Whole>(q, w, ids, bins, rows, latent, hidden, out);
   if (width == 16)
@@ -404,8 +525,9 @@ struct ExpertA8 {
     });
     if (stats)
       stats->add(quant, "expert_quant");
-    return q.parallel_for(sycl::range<1>(count * tiles), [=](sycl::id<1> item) [[intel::sycl_explicit_simd]] {
-      int bin = item[0] / tiles, tile = item[0] % tiles;
+    return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(count) * tiles, 1),
+                          [=](sycl::nd_item<1> item) [[intel::sycl_explicit_simd]] {
+      int bin = static_cast<int>(item.get_group(0)) / tiles, tile = static_cast<int>(item.get_group(0)) % tiles;
       if (bin >= bins[0])
         return;
       const int *slots = bins + 1 + bin * width;

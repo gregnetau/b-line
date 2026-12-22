@@ -1,7 +1,9 @@
 #include "prefill_trace.hpp"
 #include "gdp.hpp"
 #include "layer.hpp"
+#include "xenithium/arch/nemochonk/arch.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <cstdlib>
 #include <string_view>
@@ -265,9 +267,9 @@ void chunk_gdp(Layer &l, int rows, const float *qkv, const float *decay, const f
   l.record(solve, "gdp_chunk");
 }
 
-Gdp::Gdp(Layer &l) : owner_(&l) {
-  if (!l.q.is_in_order())
-    throw std::invalid_argument("GDP requires an in-order queue");
+Gdp::Gdp(Layer &l, int slots) : owner_(&l), slots_(slots), next_(size_t(slots), 0) {
+  if (!l.q.is_in_order() || slots < 1 || slots > arch::nemochonk::kMaxSlots)
+    throw std::invalid_argument("GDP requires an in-order queue and 1..8 slots");
   check_dims(l, "attn_q.weight", 3072, q_width);
   check_dims(l, "attn_k.weight", 3072, updates * q_width);
   check_dims(l, "attn_v.weight", 3072, updates * v_width);
@@ -299,65 +301,90 @@ Gdp::Gdp(Layer &l) : owner_(&l) {
   dt_ = vector_param(l, "ssm_dt.bias", heads);
   norm_ = vector_param(l, "ssm_norm.weight", v_width);
 
-  history_ = l.alloc<float>(history_size);
-  state_ = l.alloc<float>(state_size);
-  qkv_ = l.work<float>(Slot::qkv, l.capacity * channels);
-  decay_ = l.work<float>(Slot::decay, l.capacity * heads);
-  beta_ = l.work<float>(Slot::beta, l.capacity * heads * updates);
-  gate_ = l.work<float>(Slot::gate, l.capacity * v_width);
+  history_ = l.alloc<float>(size_t(slots) * history_size);
+  state_ = l.alloc<float>(size_t(slots) * state_size);
+  qkv_ = l.work<float>(Slot::qkv, size_t(l.capacity) * channels);
+  decay_ = l.work<float>(Slot::decay, size_t(l.capacity) * heads);
+  beta_ = l.work<float>(Slot::beta, size_t(l.capacity) * heads * updates);
+  gate_ = l.work<float>(Slot::gate, size_t(l.capacity) * v_width);
   if (prefill_option("XEN_NEMO_GDP_CHUNK"))
     gram_ = l.work<float>(Slot::gram, gram_floats(l.capacity));
-  result_ = l.work<float>(Slot::result, l.capacity * v_width);
+  result_ = l.work<float>(Slot::result, size_t(l.capacity) * v_width);
   reset(l);
 }
 
 void Gdp::reset(Layer &l) {
   if (&l != owner_)
     throw std::logic_error("GDP state belongs to another layer");
-  l.q.memset(history_, 0, history_size * sizeof(float));
-  l.q.memset(state_, 0, state_size * sizeof(float));
-  next_ = 0;
+  l.q.memset(history_, 0, size_t(slots_) * history_size * sizeof(float));
+  l.q.memset(state_, 0, size_t(slots_) * state_size * sizeof(float));
+  std::fill(next_.begin(), next_.end(), 0);
+}
+
+void Gdp::reset(Layer &l, int slot) {
+  if (&l != owner_ || slot < 0 || slot >= slots_)
+    throw std::logic_error("GDP slot out of range");
+  l.q.memset(history_ + size_t(slot) * history_size, 0, history_size * sizeof(float));
+  l.q.memset(state_ + size_t(slot) * state_size, 0, state_size * sizeof(float));
+  next_[size_t(slot)] = 0;
 }
 
 static_assert(Gdp::snapshot_floats == state_size + history_size);
-void Gdp::save(float *dst) const {
-  owner_->q.memcpy(dst, history_, history_size * sizeof(float));
-  owner_->q.memcpy(dst + history_size, state_, state_size * sizeof(float));
+void Gdp::save(int slot, float *dst) const {
+  if (slot < 0 || slot >= slots_)
+    throw std::logic_error("GDP save slot out of range");
+  owner_->q.memcpy(dst, history_ + size_t(slot) * history_size, history_size * sizeof(float));
+  owner_->q.memcpy(dst + history_size, state_ + size_t(slot) * state_size, state_size * sizeof(float));
 }
-void Gdp::restore(const float *src, int pos) {
-  owner_->q.memcpy(history_, src, history_size * sizeof(float));
-  owner_->q.memcpy(state_, src + history_size, state_size * sizeof(float));
-  next_ = pos;
+void Gdp::restore(int slot, const float *src, int pos) {
+  if (slot < 0 || slot >= slots_ || pos < 0 || pos > owner_->ctx)
+    throw std::logic_error("GDP restore slot/pos out of range");
+  owner_->q.memcpy(history_ + size_t(slot) * history_size, src, history_size * sizeof(float));
+  owner_->q.memcpy(state_ + size_t(slot) * state_size, src + history_size, state_size * sizeof(float));
+  next_[size_t(slot)] = pos;
 }
 
-void Gdp::cancel_recording(int pos) {
-  if (next_ != pos && next_ != pos + 1)
+void Gdp::cancel_recording(int slot, int pos, int rows) {
+  if (slot < 0 || slot >= slots_ || rows < 1 || pos < 0 || pos > owner_->ctx - rows)
+    throw std::logic_error("GDP cancel_recording slot");
+  if (next_[size_t(slot)] != pos && next_[size_t(slot)] != pos + rows)
     throw std::logic_error("GDP recording position");
-  next_ = pos;
+  next_[size_t(slot)] = pos;
 }
 
-void Gdp::replay(int pos) {
-  if (pos != next_ || pos >= owner_->ctx)
+void Gdp::replay(int slot, int pos, int rows) {
+  if (slot < 0 || slot >= slots_ || pos != next_[size_t(slot)] || rows < 1 || pos > owner_->ctx - rows)
     throw std::logic_error("invalid GDP graph position");
-  ++next_;
+  next_[size_t(slot)] += rows;
+}
+
+void Gdp::ensure_verify_tape(Layer &l) {
+  if (&l != owner_)
+    throw std::logic_error("GDP state belongs to another layer");
+  if (!tape_)
+    tape_ = l.alloc<float>(3 * snapshot_floats);
 }
 
 // The last row is already live. Keep only the three possible earlier
 // prefixes, including the rolling convolution, on the owning card.
-void Gdp::commit_prefix(int count, int end) {
-  if (!tape_ || count < 1 || count > 3 || end >= next_ || next_ - end + count > 4)
+void Gdp::commit_prefix(int slot, int count, int end) {
+  if (slot < 0 || slot >= slots_ || !tape_ || count < 1 || count > 3 || end >= next_[size_t(slot)] ||
+      next_[size_t(slot)] - end + count > 4)
     throw std::logic_error("invalid GDP partial commit");
-  restore(tape_ + (count - 1) * snapshot_floats, end);
+  restore(slot, tape_ + (count - 1) * snapshot_floats, end);
 }
-void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool verify) {
+void Gdp::step(Layer &l, const float *x, float *out, int slot, int pos, int rows, bool verify) {
+  if (slot < 0 || slot >= slots_)
+    throw std::logic_error("GDP step slot out of range");
   if (verify && rows > 4)
     throw std::logic_error("verify width");
   if (verify && rows > 1 && !tape_)
     tape_ = l.alloc<float>(3 * snapshot_floats);
   auto *tape = verify ? tape_ : nullptr;
-  if (&l != owner_ || pos != next_ || rows < 1 || rows > l.capacity || pos > l.ctx - rows)
+  if (&l != owner_ || pos != next_[size_t(slot)] || rows < 1 || rows > l.capacity || pos > l.ctx - rows)
     throw std::logic_error("GDP expects consecutive positions after reset");
-  float *qkv = qkv_, *history = history_, *state = state_, *decay = decay_;
+  float *qkv = qkv_, *history = history_ + size_t(slot) * history_size, *state = state_ + size_t(slot) * state_size;
+  float *decay = decay_;
   float *beta = beta_, *gate = gate_, *result = result_;
   const float *conv = conv_, *a = a_, *dt = dt_, *norm = norm_;
 
@@ -496,6 +523,145 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
   });
   l.record(norm_event, "gdp_norm");
   l.mv("attn_output.weight", result, out, rows);
-  next_ += rows;
+  next_[size_t(slot)] += rows;
+}
+
+void Gdp::step_batch(Layer &l, const float *x, float *out, const int *slots, const int *positions, int n_seqs) {
+  if (&l != owner_ || n_seqs < 1 || n_seqs > slots_ || n_seqs > l.capacity)
+    throw std::logic_error("GDP batch size out of range");
+  if (n_seqs == 1) {
+    step(l, x, out, slots[0], positions[0], 1, false);
+    return;
+  }
+  uint32_t seen = 0;
+  for (int r = 0; r < n_seqs; ++r) {
+    const int sl = slots[r], p = positions[r];
+    if (sl < 0 || sl >= slots_ || (seen & (1u << sl)) || p != next_[size_t(sl)] || p >= l.ctx)
+      throw std::logic_error("GDP batch slot/position mismatch");
+    seen |= (1u << sl);
+  }
+  const int rows = n_seqs;
+  float *qkv = qkv_, *history_base = history_, *state_base = state_, *decay = decay_;
+  float *beta = beta_, *gate = gate_, *result = result_;
+  const float *conv = conv_, *a = a_, *dt = dt_, *norm = norm_;
+  struct SlotMap { int id[arch::nemochonk::kMaxSlots]; };
+  SlotMap smap{};
+  for (int r = 0; r < rows; ++r)
+    smap.id[r] = slots[r];
+
+  if (fuse_) {
+    const auto *input = l.cast_input(x, rows, q_width);
+    if (l.peer && !l.local_prompt()) {
+      project_pair(l, input, qkv, gate, rows);
+    } else if (!l.peer && rows <= 4) {
+      auto plane = [&](const char *key, float *dst) {
+        const auto &t = l.tensors.at(key);
+        return Plane{static_cast<const int8_t *>(t.data), t.row_scale, dst};
+      };
+      const auto q = plane("attn_q.weight", qkv), k = plane("attn_k.weight", qkv + rows * q_width);
+      const auto v = plane("attn_v.weight", qkv + rows * v_offset), z = plane("attn_gate.weight", gate);
+      auto launch = [&]<int M>() { return project_gdp<M>(l.q, input, q, k, v, z); };
+      auto ev = rows == 2 ? launch.template operator()<2>()
+                : rows == 3 ? launch.template operator()<3>()
+                            : launch.template operator()<4>();
+      l.record(ev, "attn_qkv_gate");
+    } else {
+      l.project("attn_q.weight", input, qkv, rows);
+      l.project("attn_k.weight", input, qkv + rows * q_width, rows);
+      l.project("attn_v.weight", input, qkv + rows * v_offset, rows);
+      l.project("attn_gate.weight", input, gate, rows);
+    }
+  } else {
+    l.mv("attn_q.weight", x, qkv, rows);
+    l.mv("attn_k.weight", x, qkv + rows * q_width, rows);
+    l.mv("attn_v.weight", x, qkv + rows * v_offset, rows);
+    l.mv("attn_gate.weight", x, gate, rows);
+  }
+  l.mv("ssm_alpha.weight", x, decay, rows);
+  l.mv("ssm_beta.weight", x, beta, rows);
+
+  // One conv kernel across all active slots: each work-group handles (slot_row r, 128-channel block).
+  constexpr int groups_per_row = channels / key;
+  auto conv_event = l.q.parallel_for(sycl::nd_range<1>(size_t(rows) * channels, key), [=](sycl::nd_item<1> it) {
+    const int g = int(it.get_group_linear_id());
+    const int r = g / groups_per_row;
+    const int i = (g % groups_per_row) * key + int(it.get_local_linear_id());
+    const int sl = smap.id[r];
+    float *history = history_base + size_t(sl) * history_size;
+    const float *w = conv + 4 * i;
+    const float x0 = history[i], x1 = history[channels + i], x2 = history[2 * channels + i];
+    const int start = i < q_width ? 0 : i < v_offset ? q_width : v_offset;
+    const int stride = i < q_width ? q_width : i < v_offset ? updates * q_width : updates * v_width;
+    const int off = start * rows + r * stride + i - start;
+    const float x3 = qkv[off];
+    const float z = x0 * w[0] + x1 * w[1] + x2 * w[2] + x3 * w[3];
+    float y = z * sigmoid(z);
+    if (i < v_offset) {
+      const float ss = sycl::reduce_over_group(it.get_group(), y * y, sycl::plus<float>());
+      y *= sycl::rsqrt(ss + 1e-6f);
+    }
+    qkv[off] = y;
+    history[i] = x1;
+    history[channels + i] = x2;
+    history[2 * channels + i] = x3;
+    if (i < heads * updates)
+      beta[r * heads * updates + i] = sigmoid(beta[r * heads * updates + i]);
+    if (i < heads) {
+      const float u = decay[r * heads + i] + dt[i];
+      const float softplus = sycl::fmax(u, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(u)));
+      decay[r * heads + i] = sycl::exp(a[i] * softplus);
+    }
+  });
+  l.record(conv_event, "gdp_conv");
+
+  // One state-update kernel across all active slots: each subgroup owns (slot_row r, head/value row).
+  constexpr int lanes = 16, span = key / lanes;
+  constexpr int state_groups_per_row = (v_width * lanes) / 128;
+  auto state_event = l.q.parallel_for(sycl::nd_range<1>(size_t(rows) * v_width * lanes, 128),
+                                      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    const auto sg = it.get_sub_group();
+    const int lane = sg.get_local_linear_id();
+    const int g = int(it.get_group_linear_id());
+    const int r = g / state_groups_per_row;
+    const int row = (g % state_groups_per_row) * (128 / lanes) + int(sg.get_group_linear_id());
+    const int h = row / value;
+    const int sl = smap.id[r];
+    float *s = state_base + size_t(sl) * state_size + size_t(row) * key + lane;
+    float acc[span];
+    for (int i = 0; i < span; ++i)
+      acc[i] = s[i * lanes] * decay[r * heads + h];
+    for (int t = 0; t < updates; ++t) {
+      const float *k = qkv + (rows + r * updates + t) * q_width + h * key + lane;
+      float dot = 0;
+      for (int i = 0; i < span; ++i)
+        dot += acc[i] * k[i * lanes];
+      dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+      const float delta =
+          beta[(r * updates + t) * heads + h] * (qkv[rows * v_offset + (r * updates + t) * v_width + row] - dot);
+      for (int i = 0; i < span; ++i)
+        acc[i] += delta * k[i * lanes];
+    }
+    float dot = 0;
+    for (int i = 0; i < span; ++i)
+      dot += acc[i] * qkv[r * q_width + h * key + i * lanes + lane];
+    dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+    if (lane == 0)
+      result[r * v_width + row] =
+          (dot * 0.08838834764831845f) * (gate[r * v_width + row] * sigmoid(gate[r * v_width + row]));
+    for (int i = 0; i < span; ++i)
+      s[i * lanes] = acc[i];
+  });
+  l.record(state_event, "gdp_state");
+
+  auto norm_event = l.q.parallel_for(sycl::nd_range<1>(size_t(rows) * v_width, value), [=](sycl::nd_item<1> it) {
+    const int i = int(it.get_global_linear_id());
+    const float y = result[i];
+    const float ss = sycl::reduce_over_group(it.get_group(), y * y, sycl::plus<float>());
+    result[i] = y * sycl::rsqrt(ss / value + 1e-5f) * norm[i % v_width];
+  });
+  l.record(norm_event, "gdp_norm");
+  l.mv("attn_output.weight", result, out, rows);
+  for (int r = 0; r < rows; ++r)
+    next_[size_t(slots[r])] += 1;
 }
 } // namespace xenithium::nemochonk

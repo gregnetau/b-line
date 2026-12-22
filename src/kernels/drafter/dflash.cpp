@@ -787,11 +787,14 @@ void df_select_ref(int seg_rows, const uint64_t *keys, const float *hp, int rank
 // ---- DDTree: the best-first draft tree ----
 template <int kN, typename KernelTag>
 sycl::event df_tree_impl(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *hp, int rank, const bf16 *pred_cb, const bf16 *succ_cb,
-                         const int32_t *anchors, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp, const int32_t *sub_map, int sub_map_n) {
+                         const int32_t *anchors, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp, const int32_t *sub_map, int sub_map_n,
+                         DfTreeNoise tree_noise) {
   constexpr int kParts = 16, kItems = kDfTopK * kParts, kTreeInts = 1 + 2 * kN;
   const int per = rank / kParts, D = seg_rows - 1;
   const float lcut = cut > 0.f ? sycl::log(cut) : -std::numeric_limits<float>::infinity();
   const float tscale = inv_temp;
+  const DraftNoiseRec *noise = tree_noise.rec;
+  const float noise_inv_t_max = tree_noise.inv_t_max;
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float, 1> part(sycl::range<1>(kItems), h);
     sycl::local_accessor<float, 1> score(sycl::range<1>(kDfTopK), h);
@@ -814,6 +817,8 @@ sycl::event df_tree_impl(sycl::queue &q, int segs, int seg_rows, const uint64_t 
         const uint16_t bb = (o & 0x8000) ? static_cast<uint16_t>(o & 0x7fff) : static_cast<uint16_t>(~o & 0xffff);
         return sycl::bit_cast<float>(static_cast<uint32_t>(bb) << 16);
       };
+      const DraftNoiseRec nz = noise ? noise[s] : DraftNoiseRec{};
+      const bool use_nz = (nz.inv_t > 0.0f && nz.inv_t <= noise_inv_t_max);
       if (lid == 0) ntok[0] = anchors[s], npar[0] = -1, ndep[0] = 0, nnext[0] = 0, nw[0] = 0.f, nw1[0] = 0.f, ctl[0] = 0, ctl[1] = 1;
       sycl::group_barrier(it.get_group());
       for (;;) {
@@ -832,8 +837,14 @@ sycl::event df_tree_impl(sycl::queue &q, int segs, int seg_rows, const uint64_t 
           if (lid < kDfTopK) {
             float t = 0.f;
             for (int i = 0; i < kParts; ++i) t += part[lid * kParts + i];
-            score1[lid] = val_of(keys[static_cast<size_t>(row) * kDfTopK + lid]) + t;
-            score[lid] = score1[lid] * tscale;  // the tree's temperature
+            const uint64_t kl = keys[static_cast<size_t>(row) * kDfTopK + lid];
+            const float raw = val_of(kl) + t;
+
+            const float val = use_nz
+                ? (raw * nz.inv_t + util::gumbel(nz.key, nz.pos + static_cast<uint64_t>(ndep[node]), tok_of(kl)))
+                : raw;
+            score1[lid] = val;
+            score[lid] = use_nz ? val : (val * tscale);  // exact DICE score when use_nz; otherwise apply tree temperature
           }
           sycl::group_barrier(it.get_group());
           if (lid < kDfTopK) {
@@ -892,19 +903,20 @@ sycl::event df_tree_impl(sycl::queue &q, int segs, int seg_rows, const uint64_t 
 }
 
 sycl::event df_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *hp, int rank, const bf16 *pred_cb, const bf16 *succ_cb,
-                    const int32_t *anchors, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp, const int32_t *sub_map, int sub_map_n) {
+                    const int32_t *anchors, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp, const int32_t *sub_map, int sub_map_n,
+                    DfTreeNoise tree_noise) {
   if (sub_map && sub_map_n < 1) throw std::invalid_argument("df_tree: sub_map_n");
   constexpr int kParts = 16;
   if (segs < 1 || seg_rows < 2 || segs * seg_rows > kMaxRows || rank % kParts || budget < 1 || budget >= kWideTreeRows)
     throw std::invalid_argument("df_tree: shape");
   if (budget < kTreeRows)
-    return df_tree_impl<kTreeRows, DfTreeK>(q, segs, seg_rows, keys, hp, rank, pred_cb, succ_cb, anchors, sub_k, sub_s0, budget, cut, tree, inv_temp, sub_map, sub_map_n);
-  return df_tree_impl<kWideTreeRows, DfTreeWideK>(q, segs, seg_rows, keys, hp, rank, pred_cb, succ_cb, anchors, sub_k, sub_s0, budget, cut, tree, inv_temp, sub_map, sub_map_n);
+    return df_tree_impl<kTreeRows, DfTreeK>(q, segs, seg_rows, keys, hp, rank, pred_cb, succ_cb, anchors, sub_k, sub_s0, budget, cut, tree, inv_temp, sub_map, sub_map_n, tree_noise);
+  return df_tree_impl<kWideTreeRows, DfTreeWideK>(q, segs, seg_rows, keys, hp, rank, pred_cb, succ_cb, anchors, sub_k, sub_s0, budget, cut, tree, inv_temp, sub_map, sub_map_n, tree_noise);
 }
 
 template <int kN>
 void df_tree_ref_impl(int seg_rows, const uint64_t *keys, const float *hp, int rank, const uint16_t *pred_cb, const uint16_t *succ_cb, int32_t anchor, int sub_k,
-                      int sub_s0, int budget, float cut, int32_t *tree, float inv_temp, const int32_t *sub_map, int sub_map_n) {
+                      int sub_s0, int budget, float cut, int32_t *tree, float inv_temp, const int32_t *sub_map, int sub_map_n, DfTreeNoise tree_noise) {
   constexpr int kParts = 16, kTreeInts = 1 + 2 * kN;
   const int D = seg_rows - 1, per = rank / kParts;
   auto tok_of = [&](uint64_t key) {
@@ -914,6 +926,8 @@ void df_tree_ref_impl(int seg_rows, const uint64_t *keys, const float *hp, int r
   int32_t ntok[kN] = {anchor}, npar[kN] = {-1}, ndep[kN] = {0}, nnext[kN] = {0};
   float nw[kN] = {0.f}, clp[kN][kDfTopK] = {}, nw1[kN] = {0.f}, clp1[kN][kDfTopK] = {};
   int32_t ctok[kN][kDfTopK] = {};
+  const DraftNoiseRec nz = tree_noise.rec ? *tree_noise.rec : DraftNoiseRec{};
+  const bool use_nz = (nz.inv_t > 0.0f && nz.inv_t <= tree_noise.inv_t_max);
   auto cands = [&](int node) {  // the device's fp32 sums in its order
     const int row = ndep[node] + 1;
     float sc[kDfTopK], sc1[kDfTopK];
@@ -928,8 +942,13 @@ void df_tree_ref_impl(int seg_rows, const uint64_t *keys, const float *hp, int r
                  bf16_value(succ_cb[static_cast<size_t>(t) * rank + i]);
         tot += acc;
       }
-      sc1[b] = static_cast<float>(df_key_value(key)) + tot;
-      sc[b] = sc1[b] * inv_temp;
+      const float raw = static_cast<float>(df_key_value(key)) + tot;
+
+      const float val = use_nz
+          ? (raw * nz.inv_t + util::gumbel(nz.key, nz.pos + static_cast<uint64_t>(ndep[node]), t))
+          : raw;
+      sc1[b] = val;
+      sc[b] = use_nz ? val : (val * inv_temp);
     }
     float mx1 = sc1[0];
     for (int i = 1; i < kDfTopK; ++i) mx1 = std::fmax(mx1, sc1[i]);
@@ -971,13 +990,13 @@ void df_tree_ref_impl(int seg_rows, const uint64_t *keys, const float *hp, int r
 }
 
 void df_tree_ref(int seg_rows, const uint64_t *keys, const float *hp, int rank, const uint16_t *pred_cb, const uint16_t *succ_cb, int32_t anchor, int sub_k,
-                 int sub_s0, int budget, float cut, int32_t *tree, float inv_temp, const int32_t *sub_map, int sub_map_n) {
+                 int sub_s0, int budget, float cut, int32_t *tree, float inv_temp, const int32_t *sub_map, int sub_map_n, DfTreeNoise tree_noise) {
   if (sub_map && sub_map_n < 1) throw std::invalid_argument("df_tree_ref: sub_map_n");
   if (seg_rows < 2 || rank % 16 || budget < 1 || budget >= kWideTreeRows) throw std::invalid_argument("df_tree_ref: shape");
   if (budget < kTreeRows)
-    df_tree_ref_impl<kTreeRows>(seg_rows, keys, hp, rank, pred_cb, succ_cb, anchor, sub_k, sub_s0, budget, cut, tree, inv_temp, sub_map, sub_map_n);
+    df_tree_ref_impl<kTreeRows>(seg_rows, keys, hp, rank, pred_cb, succ_cb, anchor, sub_k, sub_s0, budget, cut, tree, inv_temp, sub_map, sub_map_n, tree_noise);
   else
-    df_tree_ref_impl<kWideTreeRows>(seg_rows, keys, hp, rank, pred_cb, succ_cb, anchor, sub_k, sub_s0, budget, cut, tree, inv_temp, sub_map, sub_map_n);
+    df_tree_ref_impl<kWideTreeRows>(seg_rows, keys, hp, rank, pred_cb, succ_cb, anchor, sub_k, sub_s0, budget, cut, tree, inv_temp, sub_map, sub_map_n, tree_noise);
 }
 
 // ---- the deferred context ----

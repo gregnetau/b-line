@@ -762,7 +762,10 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
       ev.gate_up = moe_rows_gate_up_w8_blk(q, s, max_blks, x, ws, sc);
       ev.down = moe_rows_down_w8_blk(q, s, max_blks, ws, sc);
     } else {
-    ev.gate_up = blocks ? moe_rows_gate_up_blk(q, s, max_blks, xe, ws, sc) : moe_rows_gate_up(q, s, max_segs, xe, ws, sc);
+    const bool split = blocks && !sc.gu_pair && moe_rows_gate_up_split_shape(s);
+    ev.gate_up = split    ? moe_rows_gate_up_blk_split(q, s, max_blks, xe, ws, sc)
+                 : blocks ? moe_rows_gate_up_blk(q, s, max_blks, xe, ws, sc)
+                          : moe_rows_gate_up(q, s, max_segs, xe, ws, sc);
     if (s.rot && m > 0) moe_hadamard_rows(q, m * s.topk, s.inter_local(), s.inter_local(), sc.h, sc.h, kHalf);
     const bool quarters = moe_tp_piece(s.inter_local()) == kQuarter;  // TP4's 160 columns per card
     ev.down = blocks                ? moe_rows_down_blk(q, s, max_blks, ws, sc)

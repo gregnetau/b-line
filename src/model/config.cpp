@@ -26,6 +26,25 @@ ModelConfig ModelConfig::load(const std::string &model_dir) {
   c.dir_ = std::filesystem::absolute(model_dir).lexically_normal().string();
   const std::string path = c.dir_ + "/config.json";
   std::string err;
+  if (!std::filesystem::exists(path)) {
+    const std::string mpath = c.dir_ + "/manifest.json";
+    if (std::filesystem::exists(mpath)) {
+      json::Value mf;
+      if (!json::parse(read_text_file(mpath), mf, &err) || !mf.is_object())
+        throw std::runtime_error(mpath + ": " + err);
+      const std::string *fmt = mf.get_string("format");
+      if (fmt && (*fmt == "nemochonk-mxfp4-v1" || *fmt == "nemochonk-iq-v1" || *fmt == "nemochonk-mixed-v1")) {
+        const std::string synth =
+            "{\"model_type\":\"nemochonk\",\"architectures\":[\"NemoChonkForCausalLM\"],"
+            "\"vocab_size\":262144,\"hidden_size\":3072,\"num_hidden_layers\":40,"
+            "\"num_experts\":512,\"num_experts_per_tok\":10,\"bos_token_id\":1,\"eos_token_id\":2,"
+            "\"pack_format\":\"" + *fmt + "\"}";
+        if (!json::parse(synth, c.root_, &err) || !c.root_.is_object())
+          throw std::runtime_error(mpath + ": " + err);
+        return c;
+      }
+    }
+  }
   if (!json::parse(read_text_file(path), c.root_, &err)) throw std::runtime_error(path + ": " + err);
   if (!c.root_.is_object()) throw std::runtime_error(path + ": not a JSON object");
   return c;

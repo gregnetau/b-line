@@ -1,6 +1,10 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <array>
 #include "xenithium/arch/qwen35/model.hpp"
+#include <level_zero/ze_api.h>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
 
 #include "xenithium/arch/common/vision.hpp"
@@ -81,6 +85,19 @@ struct Model::Card {
   k::PairRowsWire pf_wire;   // the many-row mixers' two-card sum
   k::PairSplit pf_split;     // the split sum: recv + flags on this card
   std::optional<sycl::queue> side;  // the split's copies beside the compute queue (beta)
+  // v1.4.5 Wave-3: Level-Zero BCS 3-stage pipelined INT8-g32 prefill AllReduce state (TP2).
+  static constexpr int kBcsMaxLanes = 8;
+  static constexpr int kBcsEvRing = 16;
+  uint8_t *bcs_send[2] = {nullptr, nullptr};
+  uint8_t *bcs_recv[2] = {nullptr, nullptr};
+  uint32_t *bcs_flags = nullptr;
+  uint32_t *bcs_tab = nullptr;
+  ze_command_list_handle_t bcs_list = nullptr;
+  ze_event_pool_handle_t bcs_epool = nullptr;
+  ze_event_handle_t bcs_mid_ev[2][kBcsMaxLanes] = {};
+  ze_event_handle_t bcs_done_ev[2][kBcsMaxLanes] = {};
+  sycl::event bcs_q_ev[kBcsEvRing][kBcsMaxLanes] = {};
+  bool bcs_ready = false;
   int32_t *pf_ids = nullptr;        // the chunk's token ids for one embedding gather (pinned host)
   int32_t *ring_table = nullptr;    // arch flint: the sliding layers' ring pages, [slots][ring pages] identity
   std::vector<void *> mem;
@@ -155,7 +172,7 @@ int Model::a8_body_for(int body) const {
   return fab_.size() == 1 ? kA8BodyTp1 : kA8BodyTp2;
 }
 
-Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab_(fab), opt_(opt) {
+Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab_(fab), opt_(opt), model_dir_(dir) {
   check_attn_qk(opt);  // 
   k::w4a16_pf_set_dequant(opt_.prefill_w4_dequant);  // the many-row W4 GEMMs' numerics (process-wide)
   k::w4a16_pf_set_a8(opt_.prefill_w4_a8);  // W4A8 prefill (process-wide)
@@ -282,6 +299,12 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   if (!opt.lora_dir.empty()) lora_ = std::make_unique<LoraSet>(fab, cfg_, opt.lora_dir, opt.prefill_chunk);  // weights + scratch, before any VRAM fit
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, opt.head_rescore > 0, rows_cap_);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), rows_cap_);  // device scratch before any VRAM fit
+  if (const char *gs = std::getenv("XEN_GPU_SAMPLE"); !gs || std::string(gs) != "0") {
+    gpu_sampler_ = std::make_unique<arch::TpGpuSampler>();
+    std::vector<sycl::queue *> qs;
+    for (size_t c = 0; c < fab.size(); ++c) qs.push_back(&fab_.compute(c));
+    gpu_sampler_->init(qs, std::min(rows_cap_, arch::TpGpuSampler::kMaxRows));
+  }
   if (opt.head_rescore > 0) head_->set_mode(HeadMode::rescore, opt.head_rescore);
   mlp_ = std::make_unique<Mlp>(fab, cfg_, rows_cap_);
   // (its many-row scratch after the cards' stage arenas, h inside them)
@@ -307,6 +330,10 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   const int H = cfg_.hidden, L = cfg_.layers;
   // with DFlash a verify carries up to 8 rows of one sequence: the GDN's pending logs hold 8 rows
   rows_max_ = opt.dflash_dir.empty() && !opt.rows8 ? kRows : k::kGdnMaxRows;  // rows8
+  if (opt.copy_lookup) {
+    const int want_lk = (!cfg_.flint && !cfg_.llama()) ? std::min(k::kGdnWideRows, step_rows_) : std::min(k::kGdnMaxRows, step_rows_);
+    if (want_lk > rows_max_) rows_max_ = want_lk;
+  }
   // 16-row verifies of one sequence (seg_rows 16), a drafter trained on a block of 16 or more
   if (opt.seg_rows != 0 && opt.seg_rows != k::kGdnMaxRows && opt.seg_rows != k::kGdnWideRows) throw std::invalid_argument("qwen35 model: segment rows 8 or 16");
   if (opt.seg_rows == k::kGdnWideRows) {
@@ -540,6 +567,90 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     }
   }
   pf_ready_peer_targets();
+  // v1.4.5 Wave-3: Level-Zero BCS 3-stage pipelined INT8-g32 prefill AllReduce (TP2).
+  // Allocated BEFORE kv_fit() so PR #90 real-free-VRAM sizing accounts for every byte.
+  if (C == 2 && opt_.prefill_bcs && !opt_.prefill_slices && (H % 256 == 0) && opt_.prefill_chunk >= 256) {
+    const size_t row_b = static_cast<size_t>(H) + static_cast<size_t>(H / 32) * 2u;
+    const size_t max_bytes = static_cast<size_t>(opt_.prefill_chunk) * row_b;
+    bulk_bcs_on_ = true;
+    if (const char *el = std::getenv("XEN_QWEN35_BCS_LANES"); el && *el)
+      bcs_pf_lanes_ = std::clamp(std::atoi(el), 1, Card::kBcsMaxLanes);
+    for (int c = 0; c < 2 && bulk_bcs_on_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      auto &q = fab.compute(static_cast<size_t>(c));
+      K.bcs_send[0] = static_cast<uint8_t *>(fab.alloc(static_cast<size_t>(c), max_bytes));
+      K.bcs_send[1] = static_cast<uint8_t *>(fab.alloc(static_cast<size_t>(c), max_bytes));
+      K.bcs_recv[0] = static_cast<uint8_t *>(fab.alloc_stage(static_cast<size_t>(c), max_bytes));
+      K.bcs_recv[1] = static_cast<uint8_t *>(fab.alloc_stage(static_cast<size_t>(c), max_bytes));
+      K.bcs_flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 4096u));
+      K.bcs_tab = static_cast<uint32_t *>(fab.alloc(static_cast<size_t>(c), 4096u * 4u * 4u));
+      K.mem.push_back(K.bcs_send[0]);
+      K.mem.push_back(K.bcs_send[1]);
+      K.mem.push_back(K.bcs_recv[0]);
+      K.mem.push_back(K.bcs_recv[1]);
+      K.mem.push_back(K.bcs_flags);
+      K.mem.push_back(K.bcs_tab);
+      q.memset(K.bcs_flags, 0, 4096u);
+      {
+        std::vector<uint32_t> tab_h(4096u * 4u);
+        for (uint32_t v = 0; v < 4096u; ++v)
+          for (uint32_t j = 0; j < 4u; ++j) tab_h[v * 4u + j] = v;
+        q.memcpy(K.bcs_tab, tab_h.data(), tab_h.size() * 4u).wait();
+      }
+      ze_device_handle_t zdev = fab.ze_device(static_cast<size_t>(c));
+      ze_command_queue_desc_t qd{};
+      qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+      qd.ordinal = fab.copy(static_cast<size_t>(c)).ordinal();
+      qd.index = 0;
+      qd.flags = 0;
+      qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+      qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+      if (zeCommandListCreateImmediate(fab.ze_context(), zdev, &qd, &K.bcs_list) == ZE_RESULT_SUCCESS) {
+        ze_event_pool_desc_t epd{};
+        epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+        epd.flags = 0;
+        epd.count = 4u * Card::kBcsMaxLanes;
+        if (zeEventPoolCreate(fab.ze_context(), &epd, 1, &zdev, &K.bcs_epool) == ZE_RESULT_SUCCESS) {
+          bool ev_ok = true;
+          for (int pr = 0; pr < 2 && ev_ok; ++pr) {
+            for (int t = 0; t < Card::kBcsMaxLanes && ev_ok; ++t) {
+              ze_event_desc_t ed{};
+              ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+              ed.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
+              ed.wait = ZE_EVENT_SCOPE_FLAG_DEVICE;
+              ed.index = static_cast<uint32_t>((pr * Card::kBcsMaxLanes + t) * 2);
+              if (zeEventCreate(K.bcs_epool, &ed, &K.bcs_mid_ev[pr][t]) != ZE_RESULT_SUCCESS) ev_ok = false;
+              ed.index = static_cast<uint32_t>((pr * Card::kBcsMaxLanes + t) * 2 + 1);
+              if (ev_ok && zeEventCreate(K.bcs_epool, &ed, &K.bcs_done_ev[pr][t]) != ZE_RESULT_SUCCESS) ev_ok = false;
+            }
+          }
+          if (ev_ok) {
+            K.bcs_ready = true;
+          } else {
+            for (int pr = 0; pr < 2; ++pr)
+              for (int t = 0; t < Card::kBcsMaxLanes; ++t) {
+                if (K.bcs_mid_ev[pr][t]) { zeEventDestroy(K.bcs_mid_ev[pr][t]); K.bcs_mid_ev[pr][t] = nullptr; }
+                if (K.bcs_done_ev[pr][t]) { zeEventDestroy(K.bcs_done_ev[pr][t]); K.bcs_done_ev[pr][t] = nullptr; }
+              }
+            zeEventPoolDestroy(K.bcs_epool);
+            K.bcs_epool = nullptr;
+            zeCommandListDestroy(K.bcs_list);
+            K.bcs_list = nullptr;
+            bulk_bcs_on_ = false;
+          }
+        } else {
+          zeCommandListDestroy(K.bcs_list);
+          K.bcs_list = nullptr;
+          bulk_bcs_on_ = false;
+        }
+      } else {
+        bulk_bcs_on_ = false;
+      }
+    }
+    if (bulk_bcs_on_)
+      std::fprintf(stderr, "qwen35 model: Level-Zero BCS 3-stage INT8-g32 prefill AllReduce ON (TP2, lanes=%d, %.1f MiB/card)\n",
+                   bcs_pf_lanes_, static_cast<double>(4u * max_bytes) / 1048576.0);
+  }
   if (!opt_.prefill_slices) {  // h in the cards' stage arenas, the reduce on the mixers' wire
     std::vector<bf16 *> h;
     std::vector<const k::PairRowsWire *> w;
@@ -737,6 +848,18 @@ Model::~Model() {
   for (float *p : lp_dev_) fab_.release(p);
   for (auto &cd : cards_)
     if (cd->side) cd->side->wait();
+  for (auto &cd : cards_) {
+    if (cd->bcs_list) zeCommandListHostSynchronize(cd->bcs_list, UINT64_MAX);
+    for (int pr = 0; pr < 2; ++pr)
+      for (int t = 0; t < Card::kBcsMaxLanes; ++t) {
+        if (cd->bcs_mid_ev[pr][t]) { zeEventDestroy(cd->bcs_mid_ev[pr][t]); cd->bcs_mid_ev[pr][t] = nullptr; }
+        if (cd->bcs_done_ev[pr][t]) { zeEventDestroy(cd->bcs_done_ev[pr][t]); cd->bcs_done_ev[pr][t] = nullptr; }
+      }
+    if (cd->bcs_epool) { zeEventPoolDestroy(cd->bcs_epool); cd->bcs_epool = nullptr; }
+    if (cd->bcs_list) { zeCommandListDestroy(cd->bcs_list); cd->bcs_list = nullptr; }
+    cd->bcs_ready = false;
+  }
+  spill_close();
   for (auto &cd : cards_)
     for (void *p : cd->mem) fab_.release(p);
   for (auto &m : kv_mem_)
@@ -2597,6 +2720,203 @@ void Model::set_prefill_options(const ModelOptions &o) {
   if (cfg_.flint) flint_options(opt_);
 }
 
+
+namespace {
+namespace esimd = sycl::ext::intel::esimd;
+using bf16 = sycl::ext::oneapi::bfloat16;
+struct Q35BulkArQuantK;
+struct Q35BulkArWaitK;
+struct Q35BulkArDeqSumK;
+
+inline size_t q35_bulk_i8_row_bytes(int n_act) {
+  return static_cast<size_t>(n_act) + static_cast<size_t>(n_act / 32) * 2u;
+}
+
+sycl::event k_q35_bulk_ar_quant(sycl::queue &q, const float *part, int rows, int n_act, uint8_t *blob) {
+  const int ng = n_act / 256;
+  const size_t row_b = q35_bulk_i8_row_bytes(n_act);
+  const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(ng);
+  constexpr size_t kWg = 64;
+  const size_t global = ((total + kWg - 1) / kWg) * kWg;
+  return q.parallel_for<Q35BulkArQuantK>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t idx = it.get_global_id(0);
+    if (idx >= total) return;
+    const size_t row = idx / static_cast<size_t>(ng);
+    const int g = static_cast<int>(idx % static_cast<size_t>(ng));
+    const float *src = part + row * static_cast<size_t>(n_act) + static_cast<size_t>(g) * 256u;
+    uint8_t *rb = blob + row * row_b;
+    esimd::simd<uint8_t, 256> codes256;
+    esimd::simd<bf16, 8> scales_b;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      esimd::simd<float, 64> v64 = esimd::block_load<float, 64>(src + p * 64);
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+        const int b = p * 2 + sub;
+        const esimd::simd<float, 32> v = v64.template select<32, 1>(sub * 32);
+        const esimd::simd<float, 8> s8(esimd::hmax<float>(esimd::abs(v)) * (1.f / 127.f));
+        const esimd::simd<bf16, 8> sb = s8;
+        const esimd::simd<float, 8> sf = sb;
+        const float sc = sf[0] > 0.f ? static_cast<float>(sf[0]) : 1.f;
+        esimd::simd<float, 32> c = esimd::rnde<float, 32>(v * (1.f / sc));
+        c = esimd::min<float, 32>(esimd::max<float, 32>(c, esimd::simd<float, 32>(-127.f)), esimd::simd<float, 32>(127.f));
+        codes256.template select<32, 1>(b * 32) = esimd::convert<uint8_t>(esimd::convert<int>(c) + 127);
+        scales_b[b] = static_cast<bf16>(sc);
+      }
+    }
+    esimd::block_store<uint8_t, 256>(rb + static_cast<size_t>(g) * 256u, codes256);
+    esimd::block_store<bf16, 8>(reinterpret_cast<bf16 *>(rb + static_cast<size_t>(n_act) + static_cast<size_t>(g) * 16u), scales_b);
+  });
+}
+
+sycl::event k_q35_bulk_ar_wait(sycl::queue &q, uint32_t *flag, uint32_t expect, uint32_t *error) {
+  return q.single_task<Q35BulkArWaitK>([=]() {
+    if (*error != 0) return;
+    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system,
+                     sycl::access::address_space::global_space>
+        a(*flag);
+    uint64_t spins = 0;
+    while (a.load() != expect) {
+      if (++spins > (1ull << 26)) {
+        *error = 1u;
+        return;
+      }
+    }
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+  });
+}
+
+sycl::event k_q35_bulk_ar_deq_sum_own(sycl::queue &q, const float *own_fp32, const uint8_t *peer_i8, int rows, int n_act, bf16 *out) {
+  const int ng = n_act / 256;
+  const size_t row_b = q35_bulk_i8_row_bytes(n_act);
+  const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(ng);
+  constexpr size_t kWg = 64;
+  const size_t global = ((total + kWg - 1) / kWg) * kWg;
+  constexpr auto kPeerUc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                             esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+  return q.parallel_for<Q35BulkArDeqSumK>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t idx = it.get_global_id(0);
+    if (idx >= total) return;
+    const size_t row = idx / static_cast<size_t>(ng);
+    const int g = static_cast<int>(idx % static_cast<size_t>(ng));
+    const float *own_src = own_fp32 + row * static_cast<size_t>(n_act) + static_cast<size_t>(g) * 256u;
+    const uint8_t *rp = peer_i8 + row * row_b;
+    const esimd::simd<bf16, 8> sp_b =
+        esimd::block_load<bf16, 8>(reinterpret_cast<const bf16 *>(rp + static_cast<size_t>(n_act) + static_cast<size_t>(g) * 16u), kPeerUc);
+    esimd::simd<uint8_t, 256> cp256 = esimd::block_load<uint8_t, 256>(rp + static_cast<size_t>(g) * 256u, kPeerUc);
+    bf16 *dst = out + row * static_cast<size_t>(n_act) + static_cast<size_t>(g) * 256u;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      esimd::simd<bf16, 128> ob128;
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        esimd::simd<float, 64> fo64 = esimd::block_load<float, 64>(own_src + (half * 2 + p) * 64);
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+          const int b = half * 4 + p * 2 + sub;
+          const esimd::simd<float, 32> fo = fo64.template select<32, 1>(sub * 32);
+          const esimd::simd<uint8_t, 32> cp = cp256.template select<32, 1>(b * 32);
+          const esimd::simd<float, 32> fp = esimd::convert<float>(esimd::convert<int>(cp) - 127) * static_cast<float>(sp_b[b]);
+          ob128.template select<32, 1>((p * 2 + sub) * 32) = esimd::simd<bf16, 32>(fo + fp);
+        }
+      }
+      esimd::block_store<bf16, 128>(dst + static_cast<size_t>(half) * 128u, ob128);
+    }
+  });
+}
+}  // namespace
+
+void Model::pf_bcs_allreduce_tp2(const float *part0, const float *part1, bf16 *out0, bf16 *out1, int m, bool owner) {
+  const int H = cfg_.hidden;
+  if (m < 1 || m > opt_.prefill_chunk || (H % 256) != 0)
+    throw std::invalid_argument("qwen35 pf_bcs_allreduce_tp2: invalid rows or hidden size");
+  const float *srcs[2] = {part0, part1};
+  bf16 *dsts[2] = {out0, out1};
+  int lo[2] = {0, 0}, hi[2] = {0, 0};
+  k::pair_split_owner_rows(0, m, &lo[0], &hi[0]);
+  k::pair_split_owner_rows(1, m, &lo[1], &hi[1]);
+  const size_t row_b = q35_bulk_i8_row_bytes(H);
+  // Half-row owner reduce-scatter over BCS INT8-g32: each card sends ONLY its peer's m/2 rows (0.53125 * m * H bytes,
+  // 47% less PCIe traffic than PairSplit BF16) and sums directly against full-FP32 own partials (zero self-quant error).
+  const int L = (m >= 512) ? std::min(bcs_pf_lanes_, 4) : 1;
+  const uint32_t use = bcs_pf_use_++;
+  const int par = static_cast<int>(use & 1u);
+  const int ring = static_cast<int>(use % static_cast<uint32_t>(Card::kBcsEvRing));
+  const uint32_t val = (use % 4094u) + 1u;
+  for (int t = 0; t < L; ++t) {
+    for (int c = 0; c < 2; ++c) {
+      const int plo = lo[c ^ 1], pm = hi[c ^ 1] - plo;
+      const int sr0 = (pm * t) / L;
+      const int sm = (pm * (t + 1)) / L - sr0;
+      if (sm <= 0) continue;
+      Card &S = *cards_[static_cast<size_t>(c)];
+      Card &P = *cards_[static_cast<size_t>(c ^ 1)];
+      const size_t off = static_cast<size_t>(sr0) * row_b;
+      const size_t bytes = static_cast<size_t>(sm) * row_b;
+      if (use >= static_cast<uint32_t>(Card::kBcsEvRing)) S.bcs_q_ev[ring][t].wait();
+      sycl::event eq = k_q35_bulk_ar_quant(fab_.compute(static_cast<size_t>(c)),
+                                           srcs[c] + static_cast<size_t>(plo + sr0) * H, sm, H, S.bcs_send[par] + off);
+      S.bcs_q_ev[ring][t] = eq;
+      ze_event_handle_t ev_q = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(eq);
+      ze_event_handle_t mid = S.bcs_mid_ev[par][t];
+      ze_event_handle_t done = S.bcs_done_ev[par][t];
+      zeCommandListAppendMemoryCopy(S.bcs_list, P.bcs_recv[par] + off, S.bcs_send[par] + off, bytes, mid, 1, &ev_q);
+      zeCommandListAppendMemoryCopy(S.bcs_list, P.bcs_flags + static_cast<size_t>(par * Card::kBcsMaxLanes + t) * 4u,
+                                    S.bcs_tab + static_cast<size_t>(val) * 4u, 16, done, 1, &mid);
+      zeCommandListAppendBarrier(S.bcs_list, nullptr, 1, &done);
+      zeCommandListAppendEventReset(S.bcs_list, mid);
+      zeCommandListAppendEventReset(S.bcs_list, done);
+    }
+  }
+  const uint32_t use2 = owner ? 0u : bcs_pf_use_++;
+  const int par2 = static_cast<int>(use2 & 1u);
+  const int ring2 = static_cast<int>(use2 % static_cast<uint32_t>(Card::kBcsEvRing));
+  const uint32_t val2 = (use2 % 4094u) + 1u;
+  for (int t = 0; t < L; ++t) {
+    for (int c = 0; c < 2; ++c) {
+      const int olo = lo[c], om = hi[c] - olo;
+      const int sr0 = (om * t) / L;
+      const int sm = (om * (t + 1)) / L - sr0;
+      if (sm <= 0) continue;
+      Card &S = *cards_[static_cast<size_t>(c)];
+      auto &q = fab_.compute(static_cast<size_t>(c));
+      const size_t off = static_cast<size_t>(sr0) * row_b;
+      k_q35_bulk_ar_wait(q, S.bcs_flags + static_cast<size_t>(par * Card::kBcsMaxLanes + t) * 4u, val, S.wire.error);
+      sycl::event ed = k_q35_bulk_ar_deq_sum_own(q, srcs[c] + static_cast<size_t>(olo + sr0) * H, S.bcs_recv[par] + off,
+                                                 sm, H, dsts[c] + static_cast<size_t>(olo + sr0) * H);
+      if (!owner) {
+        Card &P = *cards_[static_cast<size_t>(c ^ 1)];
+        if (use2 >= static_cast<uint32_t>(Card::kBcsEvRing)) S.bcs_q_ev[ring2][t].wait();
+        S.bcs_q_ev[ring2][t] = ed;
+        ze_event_handle_t ev_d = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ed);
+        ze_event_handle_t mid = S.bcs_mid_ev[par2][t];
+        ze_event_handle_t done = S.bcs_done_ev[par2][t];
+        const size_t ag_off = static_cast<size_t>(olo + sr0) * static_cast<size_t>(H);
+        const size_t ag_bytes = static_cast<size_t>(sm) * static_cast<size_t>(H) * 2u;
+        zeCommandListAppendMemoryCopy(S.bcs_list, dsts[c ^ 1] + ag_off, dsts[c] + ag_off, ag_bytes, mid, 1, &ev_d);
+        zeCommandListAppendMemoryCopy(S.bcs_list, P.bcs_flags + static_cast<size_t>(par2 * Card::kBcsMaxLanes + t) * 4u,
+                                      S.bcs_tab + static_cast<size_t>(val2) * 4u, 16, done, 1, &mid);
+        zeCommandListAppendBarrier(S.bcs_list, nullptr, 1, &done);
+        zeCommandListAppendEventReset(S.bcs_list, mid);
+        zeCommandListAppendEventReset(S.bcs_list, done);
+      }
+    }
+  }
+  if (!owner) {
+    for (int t = 0; t < L; ++t) {
+      for (int c = 0; c < 2; ++c) {
+        const int plo = lo[c ^ 1], pm = hi[c ^ 1] - plo;
+        const int sr0 = (pm * t) / L;
+        const int sm = (pm * (t + 1)) / L - sr0;
+        if (sm <= 0) continue;
+        Card &S = *cards_[static_cast<size_t>(c)];
+        k_q35_bulk_ar_wait(fab_.compute(static_cast<size_t>(c)),
+                           S.bcs_flags + static_cast<size_t>(par2 * Card::kBcsMaxLanes + t) * 4u, val2, S.wire.error);
+      }
+    }
+  }
+}
+
 void Model::prefill(const int32_t *ids, int n, const std::function<void(int64_t, int)> &on_rows, int32_t next) {
   if (n < 1) throw std::invalid_argument("qwen35 model: prefill of no tokens");
   if (last_rows_ > 0 && pending_accept_ == 0 && !pf_committed_) throw std::logic_error("qwen35 model: accept() the previous step first");
@@ -3132,8 +3452,16 @@ bool Model::pf_step(int layers) {
   };
   // the producers send the peer's rows on the side queue; the consumer (norm + its first GEMM) takes the peer's
   // rows late. Both from kSendMinRows.
+  const bool bcs_pf = split && bulk_bcs_on_ && !pr && m <= opt_.prefill_chunk && (H % 256) == 0 && !multi && !lora_ &&
+                      cards_[0]->bcs_ready && cards_[1]->bcs_ready;
+  const bool bcs_force_all = bcs_pf && []() {
+    const char *e = std::getenv("XEN_QWEN35_BCS_ALL");
+    return e && e[0] == '1' && e[1] == '\0';
+  }();
   constexpr int kSendMinRows = 512;
-  const bool send = split && opt_.prefill_send && m >= kSendMinRows && !multi && !lora_;  // (a segment is under kSendMinRows: its own call sends nothing; an adapter's deltas land after a send)
+  // When PfNorm::owner + defer can overlap own-row norm+GEMM (2048-row full chunks), keep send+defer on owner layers;
+  // run Half-Row Level-Zero BCS INT8-g32 on all non-deferred/tail/non-owner calls (or all layers with XEN_QWEN35_BCS_ALL=1).
+  const bool send = !bcs_force_all && split && opt_.prefill_send && m >= kSendMinRows && !multi && !lora_;
   const bool defer = send && opt_.prefill_defer;
   double split_ms = 0;
   // the split two-card sum of a many-row producer's fp32 partials (both cards' partial on their queues); sent: the
@@ -3149,7 +3477,9 @@ bool Model::pf_step(int layers) {
     if (pr)
       for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // the producers done: time the sum alone
     const auto t_split = std::chrono::steady_clock::now();
-    if (sent) {
+    if (bcs_pf && (bcs_force_all || !sent)) {
+      pf_bcs_allreduce_tp2(part[0], part[1], o[0], o[1], m, owner);
+    } else if (sent) {
       k::pair_split_finish(qq, side, m, H, part, o, sp, pf_seq_, nullptr, owner ? k::SplitRows::owner : defer ? k::SplitRows::deferred : k::SplitRows::all);
       if (defer) pend_seq_ = pf_seq_;
     } else {
@@ -4292,6 +4622,20 @@ int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<
   std::vector<const float *> lg;
   for (size_t c = 0; c < cards_.size(); ++c) lg.push_back(head_->card(static_cast<int>(c)).logits);
   return cands_->run(lg, rows, T, ids, vals);
+}
+
+bool Model::sample_gpu(int rows, const core::StepModel::GpuSampleReq *reqs, int32_t *out) {
+  if (!gpu_sampler_ || rows < 1 || rows > head_->rows()) return false;
+  std::vector<const float *> lg(cards_.size());
+  for (size_t c = 0; c < cards_.size(); ++c) lg[c] = head_->card(static_cast<int>(c)).logits;
+  return gpu_sampler_->sample(lg, head_->vocab_per_card(), rows, reqs, nullptr, nullptr, out, /*round_bf16=*/true);
+}
+
+bool Model::prefill_sample_gpu(int row_idx, const core::StepModel::GpuSampleReq &req, int32_t &out) {
+  if (!gpu_sampler_ || row_idx < 0 || row_idx >= head_->rows()) return false;
+  std::vector<const float *> lg(cards_.size());
+  for (size_t c = 0; c < cards_.size(); ++c) lg[c] = head_->card(static_cast<int>(c)).logits;
+  return gpu_sampler_->sample_at(lg, row_idx, head_->vocab_per_card(), 1, &req, &out, /*round_bf16=*/true);
 }
 
 std::vector<uint16_t> Model::residual(int card, int rows) {

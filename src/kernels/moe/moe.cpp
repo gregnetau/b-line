@@ -58,7 +58,7 @@ template <int M, int KS, bool A8, bool FH, int MC, int PK, int TW, bool OV, bool
 class MoeDownK;
 // How the combine's launch ends: the card's partial rounded (one card), the two-card exchange (fp32 / bf16), the
 // four-card two-hop sum (fp32 / bf16), or the four-card owner sum (fp32 / bf16: comm/wire.hpp, rows by owner).
-enum class CombineSum { local, pair, pair16, quad, quad16, owner, owner16, fp32, fp32_host, bf16_host };
+enum class CombineSum { local, pair, pair16, pair_i8, quad, quad16, quad_i8, owner, owner16, fp32, fp32_host, bf16_host };
 template <int M, CombineSum SUM>
 class MoeCombineK;
 static_assert(kMoeMailEmpty == kMoeWire16Empty && mail::kNanPairWord == kMoeWire16NanWord, "moe_wire_ref matches device constants");
@@ -1605,7 +1605,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
   const int H = s.hidden, slots = std::min(kM * s.topk, kMoeMaxSlots), topk = s.topk, chunks = H / COLS;
   const MoeRoute *rt = sc.route;
   const float *part = sc.partial;
-  const mail::QuadPeers qp = (SUM == CombineSum::quad || SUM == CombineSum::quad16) ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
+  const mail::QuadPeers qp = (SUM == CombineSum::quad || SUM == CombineSum::quad16 || SUM == CombineSum::quad_i8) ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
   const size_t hop_words = 2ull * kMoeRows * static_cast<size_t>(H);  // (quad) hop 2's slot region after hop 1's
   const mail::OwnerBoxes boxes = (SUM == CombineSum::owner || SUM == CombineSum::owner16) ? mail::owner_boxes(wire.owner) : mail::OwnerBoxes{};
   // Extract only the scalar wire fields used on the device so the full 200-byte MoeWire struct is never captured into
@@ -1670,6 +1670,12 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
         } else if constexpr (SUM == CombineSum::quad16) {  // Four cards, ((bf16(p0) + bf16(p1)) + (bf16(p2) + bf16(p3)))
           const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
           acc = mail::quad_sum_bf16<COLS>(acc, qp, at, hop_words, kMoeMailEmpty, wait_cycles, wire_error, spin_backoff);
+        } else if constexpr (SUM == CombineSum::quad_i8) {  // Four cards, 2-hop symmetric INT8-g32 (72 B / 64 cols)
+          const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
+          acc = mail::quad_sum_i8<COLS>(acc, qp, at, hop_words, kMoeMailEmpty, wait_cycles, wire_error, spin_backoff);
+        } else if constexpr (SUM == CombineSum::pair_i8) {  // Two cards, symmetric INT8-g32 (72 B / 64 cols)
+          const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
+          acc = mail::exchange_i8<COLS>(acc, wire_peer_inbox + at, wire_inbox + at, kMoeMailEmpty, wait_cycles, wire_error, spin_backoff);
         } else if constexpr (SUM == CombineSum::pair16) {
           // (MoeWire::bf16, TP2): bf16(own) packed two per word into the first COLS / 2 words of this chunk's fp32
           // slot, then bf16(own) + bf16(peer) in fp32 on both cards (bit-exact with moe_pair_sum16).
@@ -2158,9 +2164,12 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
   if (wire->owner.on())
     return wire->bf16 ? combine<kM, CombineSum::owner16>(q, s, rows, sc, *wire, parity & 1, out)
                       : combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);
-  if (wire->quad.on())
+  if (wire->quad.on()) {
+    if (wire->i8) return combine<kM, CombineSum::quad_i8>(q, s, rows, sc, *wire, parity & 1, out);
     return wire->bf16 ? combine<kM, CombineSum::quad16>(q, s, rows, sc, *wire, parity & 1, out)
                       : combine<kM, CombineSum::quad>(q, s, rows, sc, *wire, parity & 1, out);
+  }
+  if (wire->i8) return combine<kM, CombineSum::pair_i8>(q, s, rows, sc, *wire, parity & 1, out);
   return wire->bf16 ? combine<kM, CombineSum::pair16>(q, s, rows, sc, *wire, parity & 1, out)
                     : combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
 }

@@ -314,7 +314,11 @@ double Sampler::uniform() const {
   return (static_cast<double>(h >> 11) + 0.5) * 0x1p-53;  // (0, 1), 53 bits
 }
 
-bool Sampler::coupled() const { return p_.temperature > 0.0f && p_.top_k > 0 && p_.top_k <= kMaxCandidates; }
+bool Sampler::coupled() const {
+  return p_.temperature > 0.0f &&
+         ((p_.top_k > 0 && p_.top_k <= kMaxCandidates) ||
+          (p_.top_k <= 0 && (p_.top_p < 1.0f || p_.min_p > 0.0f)));
+}
 
 Sampler::DraftNoise Sampler::draft_noise() const {
   DraftNoise d;

@@ -97,12 +97,16 @@ sycl::event reduce(sycl::queue &q, int rows, int n, const float *part, PairWire 
 // is exact in fp32 (7 + 8 mantissa bits), so both cards add the same two values: the same bits on both. An item's slot
 // (COLS words of the fp32 layout) holds its COLS / 4 code words, then its COLS / kI8Group scale words: 72 bytes per 64
 // columns against the bf16 wire's 128. COLS by the rows (pair_cols_i8).
-constexpr int kI8Group = 32;
+template <int COLS>
+inline esimd::simd<float, COLS> exchange_i8(esimd::simd<float, COLS> acc, uint32_t *peer_slot, uint32_t *slot,
+                                            uint64_t wait_cycles, uint32_t *error, uint32_t spin_backoff = 0) SYCL_ESIMD_FUNCTION {
+  return mail::exchange_i8<COLS>(acc, peer_slot, slot, kPairMailEmpty, wait_cycles, error, spin_backoff);
+}
+
 template <int COLS>
 class PairReduceI8K;
 template <int COLS>
 sycl::event reduce_i8(sycl::queue &q, int rows, int n, const float *part, PairWire wire, int parity, bf16 *out) {
-  constexpr int G = kI8Group, NG = COLS / G, CW = COLS / 4, P = CW < 128 ? CW : 128;
   const int chunks = n / COLS;
   uint32_t *const wire_inbox = wire.inbox;
   uint32_t *const wire_peer_inbox = wire.peer_inbox;
@@ -113,43 +117,35 @@ sycl::event reduce_i8(sycl::queue &q, int rows, int n, const float *part, PairWi
     const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;  // a (row, chunk) grid
     esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
     const size_t at = (static_cast<size_t>(parity) * kM + r) * n + c0;
-    esimd::simd<uint32_t, CW> mine;
-    esimd::simd<float, NG> scales;
-    esimd::simd<float, COLS> own;
-#pragma unroll
-    for (int b = 0; b < NG; ++b) {
-      const esimd::simd<float, G> v = acc.template select<G, 1>(b * G);
-      const esimd::simd<float, 8> s8(esimd::hmax<float>(esimd::abs(v)) * (1.f / 127.f));
-      const esimd::simd<bf16, 8> sb = s8;
-      const esimd::simd<float, 8> sf = sb;
-      const float sc = sf[0] > 0.f ? static_cast<float>(sf[0]) : 1.f;  // (an all-zero group: codes 0)
-      esimd::simd<float, G> c = esimd::rnde<float, G>(v * (1.f / sc));
-      c = esimd::min<float, G>(esimd::max<float, G>(c, esimd::simd<float, G>(-127.f)), esimd::simd<float, G>(127.f));
-      own.template select<G, 1>(b * G) = c * sc;
-      esimd::simd<uint8_t, G> cb = esimd::convert<uint8_t>(esimd::convert<int>(c) + 127);
-      mine.template select<G / 4, 1>(b * (G / 4)) = cb.template bit_cast_view<uint32_t>().read();
-      scales[b] = sc;
-    }
-    esimd::simd<uint32_t, NG> sw = scales.template bit_cast_view<uint32_t>().read();
-    uint32_t *peer_slot = wire_peer_inbox + at, *slot = wire_inbox + at;
-#pragma unroll
-    for (int p = 0; p < CW / P; ++p) mail::mail_send<P>(peer_slot + p * P, esimd::simd<uint32_t, P>(mine.template select<P, 1>(p * P)), kPairMailEmpty, mail::kNanWord);
-    mail::mail_send<NG>(peer_slot + CW, sw, kPairMailEmpty, mail::kNanWord);
-    esimd::simd<uint32_t, CW> got;
-#pragma unroll
-    for (int p = 0; p < CW / P; ++p)
-      got.template select<P, 1>(p * P) = mail::mail_take<P>(slot + p * P, kPairMailEmpty, wait_cycles, wire_error, mail::kNanWord, spin_backoff);
-    esimd::simd<uint32_t, NG> gsw = mail::mail_take<NG>(slot + CW, kPairMailEmpty, wait_cycles, wire_error, mail::kNanWord, spin_backoff);
-    const esimd::simd<float, NG> gs = gsw.template bit_cast_view<float>().read();
-#pragma unroll
-    for (int b = 0; b < NG; ++b) {
-      esimd::simd<uint32_t, G / 4> cw = got.template select<G / 4, 1>(b * (G / 4));
-      const esimd::simd<uint8_t, G> cb = cw.template bit_cast_view<uint8_t>().read();
-      const esimd::simd<float, G> c = esimd::convert<float>(esimd::convert<int>(cb) - 127);
-      const float sc = gs[b];
-      acc.template select<G, 1>(b * G) = esimd::simd<float, G>(own.template select<G, 1>(b * G)) + c * sc;
-    }
+    acc = exchange_i8<COLS>(acc, wire_peer_inbox + at, wire_inbox + at, wait_cycles, wire_error, spin_backoff);
     const esimd::simd<bf16, COLS> o = acc;
+    o.copy_to(out + static_cast<size_t>(r) * n + c0);
+  });
+}
+
+// Symmetric 2-hop INT8-g32 four-card mailbox all-reduce (TP4 WireQuad).
+// Hop 1 exchanges INT8-g32 partials with intra-RC partner (card ^ 1, using hop1_inbox when set: 72 B vs 128 B bf16);
+// hop 2 exchanges INT8-g32 pair sums across RC (card ^ 2: 72 B vs 256 B fp32 -> -72% cross-RC traffic, -62.5% total).
+// Both hops add exact bf16-scaled int8 products in fp32, so all 4 cards produce identical bits.
+template <int COLS>
+class PairReduceI8QuadK;
+template <int COLS>
+sycl::event reduce_i8_quad(sycl::queue &q, int rows, int n, const float *part, PairWire wire, int parity, bf16 *out) {
+  const int chunks = n / COLS;
+  const mail::QuadPeers qp = mail::quad_peers(wire.quad);
+  const size_t hop_words = 2ull * kM * static_cast<size_t>(n);
+  uint32_t *const wire_error = wire.error;
+  const uint64_t wait_cycles = wire.wait_cycles;
+  const uint32_t spin_backoff = wire.spin_backoff;
+  return q.parallel_for<PairReduceI8QuadK<COLS>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+    esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
+    const size_t at = (static_cast<size_t>(parity) * kM + r) * n + c0;
+    uint32_t *const h1_own = qp.own_hop1 ? qp.own_hop1 : qp.own;
+    const uint32_t h1_backoff = qp.own_hop1 ? 0u : spin_backoff;
+    const esimd::simd<float, COLS> pair = exchange_i8<COLS>(acc, qp.partner + at, h1_own + at, wait_cycles, wire_error, h1_backoff);
+    const esimd::simd<float, COLS> sum = exchange_i8<COLS>(pair, qp.other + at + hop_words, qp.own + at + hop_words, wait_cycles, wire_error, spin_backoff);
+    const esimd::simd<bf16, COLS> o = sum;
     o.copy_to(out + static_cast<size_t>(r) * n + c0);
   });
 }
@@ -1503,7 +1499,14 @@ sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, cons
   }
   if (wire->quad.on()) {
     check_quad(wire->quad, "pair_reduce");
-    if (wire->i8) throw std::invalid_argument("pair_reduce: the int8 wire is two-card only");
+    if (wire->i8) {
+      const int ci = pair_cols_i8(rows, n);
+      if (ci == 1024) return reduce_i8_quad<1024>(q, rows, n, part, *wire, p, out);
+      if (ci == 512) return reduce_i8_quad<512>(q, rows, n, part, *wire, p, out);
+      if (ci == 256) return reduce_i8_quad<256>(q, rows, n, part, *wire, p, out);
+      if (ci == 128) return reduce_i8_quad<128>(q, rows, n, part, *wire, p, out);
+      return reduce_i8_quad<kCols>(q, rows, n, part, *wire, p, out);
+    }
     return reduce_wire<true>(q, rows, n, part, *wire, p, out);
   }
   if (wire->i8) {

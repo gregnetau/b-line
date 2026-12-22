@@ -1829,7 +1829,7 @@ struct Server::Impl final : core::EventSink {
           if (!util::load_media_url(*image_urls[k], cfg.fetch, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           util::Image im;
           if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr)) {
-            // a format the native decoders do not read (WebP, GIF, BMP, ...): the media hook's ffmpeg gets it
+            // a format the native decoders do not read (WebP, GIF, BMP, HEIC, ...): the media hook's ffmpeg gets it
             std::string aerr;
             if (!cfg.media->decode_image_aux(bytes, im, aerr)) {
               // both refused. When the fallback ran and refused the bytes (a corrupt WebP, an image past the cap),
@@ -1895,9 +1895,13 @@ struct Server::Impl final : core::EventSink {
         const int32_t istart = cfg.media->image_start(), iend = cfg.media->image_end();
         for (int32_t t : prompt) {
           if (t == pad) {
-            if (istart >= 0) expanded.push_back(istart);
-            for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
-            if (iend >= 0) expanded.push_back(iend);
+            if (!imgs[k].explicit_ids.empty()) {
+              expanded.insert(expanded.end(), imgs[k].explicit_ids.begin(), imgs[k].explicit_ids.end());
+            } else {
+              if (istart >= 0) expanded.push_back(istart);
+              for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
+              if (iend >= 0) expanded.push_back(iend);
+            }
             p.media.push_back(std::move(imgs[k].lease));
             ++k;
           } else if (vpad >= 0 && t == vpad) {

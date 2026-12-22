@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "xenithium/server/server.hpp"
+#include "xenithium/util/video.hpp"
 #include "xenithium/util/image.hpp"
 
 namespace xenithium {
@@ -116,9 +117,18 @@ class MuseVisionStore {
 // OpenAI / Anthropic MediaHook backed by MuseVisionStore.
 class MuseMediaHook final : public server::MediaHook {
  public:
-  explicit MuseMediaHook(MuseVisionStore &store) : store_(store) {}
+  explicit MuseMediaHook(MuseVisionStore &store, const std::string &vision_ffmpeg = {}) : store_(store) {
+    if (!vision_ffmpeg.empty()) {
+      std::string why;
+      (void)util::find_video_tools(vision_ffmpeg, tools_, why);
+    }
+  }
   bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner = 0) override {
     return store_.add_image(img, out, status, err, owner);
+  }
+  bool decode_image_aux(const std::string &bytes, util::Image &out, std::string &err) override {
+    if (tools_.ffmpeg.empty()) return false;
+    return util::decode_image_ffmpeg(bytes, tools_, 120.0, out, err);
   }
   int32_t image_token() const override { return store_.config().image_token_id; }
   int32_t image_start() const override { return store_.config().image_start_id; }
@@ -128,6 +138,7 @@ class MuseMediaHook final : public server::MediaHook {
 
  private:
   MuseVisionStore &store_;
+  util::VideoTools tools_;
 };
 
 // Locate pack directory containing muse_vision_q8g128.safetensors (explicit dir, or <model_dir>/vision-pack, or <model_dir>).

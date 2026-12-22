@@ -361,6 +361,106 @@ int main(int argc, char **argv) {
     std::printf("%s %s\n", line.c_str(), g_bad == before ? "ok" : "WRONG");
     std::fflush(stdout);
   }
+  // v1.4.5 Wave-3: silicon verification of ds41 WIRE_I8 (w16==2, 96 floats/chunk) + send/take_reduce_i8 + BCS INT8-g32 & raw assemble
+  {
+    const int w_rows = 16;
+    const int64_t w_elems = 1792;  // D/4 = 56 * 32 (exact ds41 hidden slice)
+    const size_t n_src = static_cast<size_t>(w_rows) * static_cast<size_t>(w_elems);
+    std::vector<float> h_src(n_src);
+    for (size_t i = 0; i < n_src; ++i)
+      h_src[i] = static_cast<float>(static_cast<int>((i * 73u + 19u) % 2001u) - 1000) * 0.003f;
+    float *d_src = sycl::malloc_device<float>(n_src, q);
+    float *d_dst = sycl::malloc_device<float>(4 * n_src, q);
+    q.memcpy(d_src, h_src.data(), n_src * sizeof(float)).wait();
+    q.memset(d_dst, 0, 4 * n_src * sizeof(float)).wait();
+    px::GSegs wg{};
+    wg.n = 1;
+    wg.s[0].src = reinterpret_cast<const uint32_t *>(d_src);
+    wg.s[0].dst = reinterpret_cast<uint32_t *>(d_dst);
+    wg.s[0].w16 = 2;
+    wg.s[0].orig_elems = static_cast<int32_t>(w_elems);
+    wg.s[0].sw = px::wire_i8_words(w_elems);
+    wg.s[0].pw = pad32(wg.s[0].sw);
+    wg.s[0].cpr = static_cast<int32_t>(wg.s[0].pw / px::kChunk);
+    wg.s[0].rows = w_rows;
+    wg.s[0].off = 0;
+    const int64_t w_stride = stride_of(static_cast<int64_t>(w_rows) * wg.s[0].pw);
+    uint32_t *w_reg = sycl::aligned_alloc_device<uint32_t>(128, static_cast<size_t>(4 * w_stride), q);
+    px::fill_empty(q, w_reg, 4 * w_stride);
+    px::Ptr4<uint32_t> w_to;
+    for (int r = 0; r < 4; ++r) w_to.p[r] = w_reg + r * w_stride;
+    px::send_gather_fast(q, wg, w_to, 1u, w_stride, st);
+    px::take_gather_fast(q, wg, w_reg, w_stride, 4, 1u, wait_cycles, st, 512);
+    const auto h_got = rd(q, d_dst, 4 * n_src);
+    const uint32_t st_w = status_of(q, st);
+    double max_err = 0.0;
+    for (int r = 0; r < w_rows; ++r)
+      for (int s2 = 0; s2 < 4; ++s2)
+        for (int64_t e = 0; e < w_elems; ++e)
+          max_err = std::max(max_err, std::abs(static_cast<double>(h_got[(static_cast<size_t>(r) * 4 + s2) * w_elems + e]) - h_src[static_cast<size_t>(r) * w_elems + e]));
+    if (st_w != 0 || max_err > 0.03) {
+      ++g_bad;
+      std::printf("FAIL WIRE_I8 gather: st=%u max_err=%.6f\n", st_w, max_err);
+    } else {
+      std::printf("WIRE_I8 gather (rows=%d elems=%lld, 32.1%% fewer chunks vs bf16): PASS (max_err=%.6f, st=0)\n",
+                  w_rows, static_cast<long long>(w_elems), max_err);
+    }
+    const int64_t r_n = 7168;
+    float *d_rout = sycl::malloc_device<float>(static_cast<size_t>(r_n), q);
+    px::fill_empty(q, w_reg, 4 * w_stride);
+    px::send_reduce_i8(q, d_src, r_n, w_to, w_stride, st);
+    px::take_reduce_i8(q, w_reg, w_stride, d_rout, r_n, 4, 0.0f, wait_cycles, st, 128);
+    const auto h_rout = rd(q, d_rout, static_cast<size_t>(r_n));
+    const uint32_t st_r = status_of(q, st);
+    double max_rerr = 0.0;
+    for (int64_t i = 0; i < r_n; ++i) max_rerr = std::max(max_rerr, std::abs(h_rout[static_cast<size_t>(i)] - 4.0 * h_src[static_cast<size_t>(i)]));
+    if (st_r != 0 || max_rerr > 0.12) {
+      ++g_bad;
+      std::printf("FAIL WIRE_I8 reduce: st=%u max_err=%.6f\n", st_r, max_rerr);
+    } else {
+      std::printf("WIRE_I8 reduce (n=%lld): PASS (max_err=%.6f, st=0)\n", static_cast<long long>(r_n), max_rerr);
+    }
+    const size_t blob_b = static_cast<size_t>(w_rows) * px::bcs_i8_row_bytes(w_elems);
+    uint8_t *d_blob = sycl::malloc_device<uint8_t>(blob_b, q);
+    q.memset(d_dst, 0, 4 * n_src * sizeof(float)).wait();
+    px::bcs_quant_i8(q, d_src, w_rows, w_elems, d_blob).wait();
+    px::Ptr4<const uint8_t> b_ptrs{{d_blob, d_blob, d_blob, d_blob}};
+    px::bcs_deq_gather_i8(q, b_ptrs, 0, w_rows, w_elems, d_dst).wait();
+    const auto h_bcs = rd(q, d_dst, 4 * n_src);
+    double max_berr = 0.0;
+    for (int r = 0; r < w_rows; ++r)
+      for (int s2 = 0; s2 < 4; ++s2)
+        for (int64_t e = 0; e < w_elems; ++e)
+          max_berr = std::max(max_berr, std::abs(static_cast<double>(h_bcs[(static_cast<size_t>(r) * 4 + s2) * w_elems + e]) - h_src[static_cast<size_t>(r) * w_elems + e]));
+    if (max_berr > 0.035) {
+      ++g_bad;
+      std::printf("FAIL BCS INT8-g32 quant+deq_gather: max_err=%.6f\n", max_berr);
+    } else {
+      std::printf("BCS INT8-g32 quant+deq_gather (rows=%d elems=%lld, 46.9%% less traffic vs bf16): PASS (max_err=%.6f)\n",
+                  w_rows, static_cast<long long>(w_elems), max_berr);
+    }
+    q.memset(d_dst, 0, 4 * n_src * sizeof(float)).wait();
+    px::Ptr4<const uint32_t> r_ptrs{{reinterpret_cast<const uint32_t *>(d_src), reinterpret_cast<const uint32_t *>(d_src),
+                                     reinterpret_cast<const uint32_t *>(d_src), reinterpret_cast<const uint32_t *>(d_src)}};
+    px::bcs_assemble_raw(q, r_ptrs, 0, w_rows, w_elems, reinterpret_cast<uint32_t *>(d_dst)).wait();
+    const auto h_raw = rd(q, d_dst, 4 * n_src);
+    size_t raw_diff = 0;
+    for (int r = 0; r < w_rows; ++r)
+      for (int s2 = 0; s2 < 4; ++s2)
+        for (int64_t e = 0; e < w_elems; ++e)
+          if (h_raw[(static_cast<size_t>(r) * 4 + s2) * w_elems + e] != h_src[static_cast<size_t>(r) * w_elems + e]) ++raw_diff;
+    if (raw_diff != 0) {
+      ++g_bad;
+      std::printf("FAIL BCS raw assemble: %zu diffs\n", raw_diff);
+    } else {
+      std::printf("BCS raw assemble (rows=%d elems=%lld): PASS (0 bit diffs)\n", w_rows, static_cast<long long>(w_elems));
+    }
+    sycl::free(d_blob, q);
+    sycl::free(d_rout, q);
+    sycl::free(w_reg, q);
+    sycl::free(d_dst, q);
+    sycl::free(d_src, q);
+  }
   sycl::free(st, q);
   std::printf("1CARD RESULT: %s (%d failed checks; R = a launch the runtime rounds if it is a plain sycl::range)\n", g_bad ? "FAILED" : "ALL OK", g_bad);
   return g_bad ? 1 : 0;

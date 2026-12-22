@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/core/batch_engine.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/expert_store.hpp"
 #include "xenithium/arch/qwen38/gdn.hpp"
@@ -63,6 +64,8 @@ class VisionStore;
 namespace xenithium::kernels {
 struct QuadOwnerSum;
 }
+
+namespace xenithium::arch { struct TpGpuSampler; }
 
 namespace xenithium::arch::qwen38 {
 
@@ -299,6 +302,13 @@ struct ModelOptions {
   // quad sums stay fp32). A numerics change (KL-gated); false = fp32 (today). Server `--decode-moe-wire`, probe
   // `--dec-moe-wire`; env XEN_MOE_WIRE_BF16=1 sets it too (server and probes alike).
   bool decode_moe_wire_bf16 = false;
+  // v1.4.5 Wave-2: symmetric INT8-g32 decode wires (72 B / 64 cols vs 256 B fp32; XEN_QWEN4_WIRE_I8).
+  bool decode_wire_i8 = false;
+  bool decode_moe_wire_i8 = false;
+  // v1.4.5 Wave-2: Level-Zero BCS 3-stage pipelined INT8-g32 prefill AllReduce on TP2 (XEN_QWEN4_BCS_PREFILL).
+  bool prefill_bcs = false;
+  // v1.4.5 Wave-2: lossless suffix/n-gram context copy lookup (--copy-lookup 1; up to 16-row GDN linear verify).
+  bool copy_lookup = false;
   // The int8 dense matrices' prefill calls of >= this many rows on oneDNN (kernels::pf_dense_set_onednn; the engine's
   // bits wherever oneDNN runs them under W8A16). Process-wide, set at load; -1 = leave the process setting (the probes:
   // XEN_PF_DENSE_ONEDNN), 0 = the engine's bodies. When on, its repack slots come out of the hot-expert budget
@@ -709,6 +719,7 @@ class Model {
   double draft_wait_ms() const { return draft_wait_ms_; }  // of draft_ms(), waiting for the cards
   // Rows one sequence's segment of a verify may carry (kGdnRows; 8 with a DFlash drafter).
   int seg_rows_max() const { return seg_rows_max_; }
+  int lookup_seg_rows_max() const { return lookup_seg_rows_max_; }  // N==1 copy-lookup verify limit (0 = off; 8 or 16)
   int step_rows_cap() const { return step_cap_; }  // rows a step may carry (ModelOptions::step_rows_cap)
   int buf_rows() const { return buf_rows_; }       // allocated decode buffer rows (64 default; 128 when step_rows_cap == 128)
   // kv_only: only the cache writes of pass 1 (front, attention mixer, the QSA projections + prep; bit for bit the KV
@@ -837,6 +848,9 @@ class Model {
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = 2 x T x 16 returned; vals as logits().
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  bool device_sample() const { return gpu_sampler_ != nullptr; }
+  bool sample_gpu(int rows, const core::StepModel::GpuSampleReq *reqs, int32_t *out);
+  bool prefill_sample_gpu(int row_idx, const core::StepModel::GpuSampleReq &req, int32_t &out);
   // Log-softmax statistics of the head's current rows on the cards (kernels/head/logprob.hpp):
   // rec = [card][rows][kLpRec] records, xt[r] = the bf16 logit of targets[r] (+inf where < 0: no
   // target). The head's rows: the last step / verify, or a prefill slice inside on_rows. Waits.
@@ -954,14 +968,15 @@ class Model {
   // PLE / GDN tree instances) x 4 + wide (an accept word above 4, the GDN's 8-row core) x 2 + p1 (every accept word <=
   // 1: the GDN core stages one previous row); seg_key_code / seg_key_wide / seg_key_p1 / seg_key_tree / seg_key_replay
   // take it apart.
-  static constexpr int seg_key(int code, bool wide, bool p1 = false, bool tree = false, bool replay = false) {
-    return code * 16 + (replay ? 8 : 0) + (tree ? 4 : 0) + (wide ? 2 : 0) + (p1 ? 1 : 0);
+  static constexpr int seg_key(int code, bool wide, bool p1 = false, bool tree = false, bool replay = false, bool wide16 = false) {
+    return code * 32 + (wide16 ? 16 : 0) + (replay ? 8 : 0) + (tree ? 4 : 0) + (wide ? 2 : 0) + (p1 ? 1 : 0);
   }
-  static constexpr int seg_key_code(int key) { return key >> 4; }  // floor: negative codes come back too
+  static constexpr int seg_key_code(int key) { return key >> 5; }  // floor: negative codes come back too
   static constexpr bool seg_key_wide(int key) { return (key & 2) != 0; }
   static constexpr bool seg_key_p1(int key) { return (key & 1) != 0; }
   static constexpr bool seg_key_tree(int key) { return (key & 4) != 0; }
   static constexpr bool seg_key_replay(int key) { return (key & 8) != 0; }
+  static constexpr bool seg_key_wide16(int key) { return (key & 16) != 0; }
   void submit_step(int rows, int seg_key, int bound);
   // A decode step's rows by owner (model.cpp, "a decode step's rows by owner"; XEN_DEC_OWNER_MIN_ROWS overrides kDecOwnerMinRows)
   bool dec_by_owner(int rows) const { return nc_ == kMaxCards && rows >= dec_owner_min_rows_; }
@@ -1043,6 +1058,9 @@ class Model {
   template <class PartOf, class OutOf>
   void pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent = nullptr);  // prefill.cpp
   void pf_split_wait();  // the pending split sum's peer rows (both cards), if any
+  void pf_bcs_allreduce_tp2(const float *part0, const float *part1, sycl::ext::oneapi::bfloat16 *out0,
+                            sycl::ext::oneapi::bfloat16 *out1, int m, const kernels::PairSplitAdd *add0 = nullptr,
+                            const kernels::PairSplitAdd *add1 = nullptr);
   // the chunk's mixer on card c; when `block` is the pending split sum's output, the card's
   // own rows first, then the wait, then the peer's (bit-identical to one call)
   void pf_mix_rows(int c, const sycl::ext::oneapi::bfloat16 *block, const kernels::HcWeights &w, sycl::ext::oneapi::bfloat16 *out);
@@ -1122,6 +1140,7 @@ class Model {
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
+  std::unique_ptr<arch::TpGpuSampler> gpu_sampler_;  // on-device GPU sampler (device_sample / sample_gpu)
   std::unique_ptr<PleTable> ple_tab_;
   HcSet hs_;
   MoeSet ms_;
@@ -1327,6 +1346,10 @@ class Model {
   double draft_ms_ = 0;
   double draft_wait_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;
+  int lookup_seg_rows_max_ = 0;
+  bool bcs_pf_on_ = false;
+  int bcs_pf_lanes_ = 4;
+  uint32_t bcs_pf_use_ = 0;
   int step_cap_ = kernels::kStepRows32;  // ModelOptions::step_rows_cap
   int buf_rows_ = kernels::kStepRows64;  // step_buf_rows_for(step_cap_): 64 unless 128-row steps opted in
   // rows a DFlash pass holds (its block rows, and its context rows): the step's capacity (one 64-row pass for a 64-row

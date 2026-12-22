@@ -28,6 +28,17 @@ inline bool dpas_qkv_enabled() { static const bool on = dpas_env("XEN_DS41_DPAS_
 inline bool dpas_woa_enabled() { static const bool on = dpas_env("XEN_DS41_DPAS_WOA"); return on; }
 inline bool dpas_wob_enabled() { static const bool on = dpas_env("XEN_DS41_DPAS_WOB"); return on; }
 inline bool dpas_shared_enabled() { static const bool on = dpas_env("XEN_DS41_DPAS_SHARED"); return on; }
+inline bool dpas_stream_enabled(const sycl::queue &q) {
+  static const int ov = [] {
+    const char *e = std::getenv("XEN_DS41_TRUNK_STREAM");
+    if (!e || !*e) return -1;
+    std::string v(e);
+    for (char &ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return (v == "0" || v == "false" || v == "no" || v == "off") ? 0 : 1;
+  }();
+  if (ov >= 0) return ov != 0;
+  return !q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu);  // dGPU: L2 uncached; iGPU: keep L2 cached
+}
 
 // All entry points assume the checkpoint's 32 x 32 e8m0 block scales (callers check Fp8Mat::block == 32; the grouped wo_a GEMV, like today's, exists for 32 blocks only).
 // plain [n][k] fp8 GEMV, bf16 x. Exactly one of out_bf16 / out_f32 must be non-null (else false). out_bf16 != null: bf16 RNE output [rows][n]; else out_f32 with round_out (bf16-rounded floats) or exact. QKV and WOB use this.
