@@ -64,7 +64,7 @@ class MediaHook {
   virtual int32_t image_start() const { return -1; }
   virtual int32_t image_end() const { return -1; }
   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
-  // An image in a format the native decoders do not read (WebP, GIF, BMP, ...): the server tries the hook after
+  // An image in a format the native decoders do not read (WebP, GIF, BMP, HEIC, ...): the server tries the hook after
   // util:decode_image refuses the bytes; a hook with ffmpeg decodes it there. The default answers false and the
   // caller keeps the native decoder's message.
   virtual bool decode_image_aux(const std::string &bytes, util::Image &out, std::string &err) {

@@ -57,7 +57,7 @@ void check(const serve::Options &o) {
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
 }
 
-int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 1024; }
+int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 2048) : 1024; }
 
 bool is_tp2_row(const serve::Options &o) {
   const char *e = std::getenv("XEN_MUSE_TP2_ROW");

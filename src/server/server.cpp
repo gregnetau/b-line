@@ -1829,7 +1829,7 @@ struct Server::Impl final : core::EventSink {
           if (!util::load_media_url(*image_urls[k], cfg.fetch, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           util::Image im;
           if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr)) {
-            // a format the native decoders do not read (WebP, GIF, BMP, ...): the media hook's ffmpeg gets it
+            // a format the native decoders do not read (WebP, GIF, BMP, HEIC, ...): the media hook's ffmpeg gets it
             std::string aerr;
             if (!cfg.media->decode_image_aux(bytes, im, aerr)) {
               // both refused. When the fallback ran and refused the bytes (a corrupt WebP, an image past the cap),

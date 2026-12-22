@@ -40,4 +40,22 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
     sycl::ext::oneapi::bfloat16 *qat_rs,
     int ng_pad);
 
+
+// ---- TP4 prefill lane exchange (copy-engine transport; see engine_model.cpp lane_exchange) ----
+// A row "blob" = n int8 codes (+127 bias) then n/32 bf16 scales: exactly the int8-g32 wire's payload, row-contiguous.
+constexpr size_t muse_lane_stride(int n) { return static_cast<size_t>(n) + static_cast<size_t>(n / 32) * 2; }
+// part (fp32 [rows][n]) -> blob rows (same quantisation as the in-kernel int8 wire). dep: an earlier event the stores must follow.
+sycl::event muse_lane_quant(sycl::queue &q, const float *part, int rows, int n, uint8_t *blob, const sycl::event *dep);
+// pair = deq(own) + deq(peer) (fp32), re-quantised into out (hop 2's payload).
+sycl::event muse_lane_pair_requant(sycl::queue &q, int rows, int n, const uint8_t *own, const uint8_t *peer, uint8_t *out, const sycl::event *dep);
+// One work-item spins until *flag == expect, then fences. Bounded: a timeout sets error[0] (sticky; later waits return at once), and the
+// caller must read it before it uses anything computed after the wait.
+sycl::event muse_lane_wait(sycl::queue &q, uint32_t *flag, uint32_t expect, uint32_t *error);
+// The fused epilogue of muse_pair_post_norm_rmsnorm_qat with the sum taken from two blobs: deq(own) + deq(peer).
+sycl::event muse_lane_post_norm_rmsnorm_qat(
+    sycl::queue &q, const uint8_t *own, const uint8_t *peer, sycl::ext::oneapi::bfloat16 *res,
+    const sycl::ext::oneapi::bfloat16 *post_gain, const sycl::ext::oneapi::bfloat16 *pre_gain, int n, float post_eps,
+    float pre_eps, int rows, bool pre_centered, sycl::ext::oneapi::bfloat16 *xn_out, int8_t *qat_aq, float *qat_sa,
+    sycl::ext::oneapi::bfloat16 *qat_rs, int ng_pad);
+
 }  // namespace xenithium::kernels
