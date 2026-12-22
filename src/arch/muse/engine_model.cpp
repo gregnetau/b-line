@@ -1753,8 +1753,9 @@ struct EngineModel::Impl {
     const char *e = std::getenv("XEN_MUSE_PF_LANES");
     lane_n = e ? std::atoi(e) : 0;
     if (lane_n < 1) { lane_n = 0; return; }
-    if (C != 4 || row_split || !cs[0].wire.i8 || !qat_on || !qat_onednn || mix_on || cfg.hidden % 256 != 0) {
-      std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP4 column split, int8 wire, QAT oneDNN)\n");
+    // (host-staged: the lanes' flags would be polled in host RAM: the wait timed out there on 4x B60)
+    if (C != 4 || row_split || !cs[0].wire.i8 || !qat_on || !qat_onednn || mix_on || cfg.hidden % 256 != 0 || fab.host_staged()) {
+      std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP4 column split, int8 wire, QAT oneDNN, direct-peer cards)\n");
       lane_n = 0;
       return;
     }
