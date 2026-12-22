@@ -36,7 +36,9 @@ void check(const serve::Options &o) {
   if (tp2_row && (o.kv == "int8" || o.kv == "int4" || o.slots > 1 || vision_on || !o.kv_spill_dir.empty() ||
                   (o.drafter != 0 && !o.drafter_model.empty())))
     throw serve::OptionError("Muse TP2 (row split) runs --kv bf16 --slots 1 without vision, spill, or a drafter; set XEN_MUSE_TP2_ROW=0 for TP2 weight split with --kv int8|int4 / --slots > 1 / --vision / --kv-spill-dir / --drafter-model");
-  if (o.slots < 1 || o.slots > 8) throw serve::OptionError("Muse serves --slots 1..8");
+  const bool step_wide = step_rows_env() > 16 && o.drafter != 0 && !o.drafter_model.empty();
+  if (o.slots < 1 || o.slots > (step_wide ? 16 : 8))
+    throw serve::OptionError(step_wide ? "Muse serves --slots 1..16 with XEN_MUSE_STEP_ROWS=32" : "Muse serves --slots 1..8 (1..16 with XEN_MUSE_STEP_ROWS=32 and the drafter)");
   if (!o.mtp.empty()) throw serve::OptionError("Muse has no MTP layer (use --drafter-model for the DFlash 2 drafter)");
   if (vision_on) {
     try {

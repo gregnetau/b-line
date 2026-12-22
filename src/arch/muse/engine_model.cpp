@@ -33,6 +33,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "engine_kernels.hpp"
@@ -251,6 +252,15 @@ struct EngineModel::Impl {
   int verify_rows = 0;
   bool verify_is_tree = false;
   int wide_tree_rows = 16;
+  // XEN_MUSE_STEP_ROWS (16 = the default, or 32): the rows a verify of five or more sequences may carry in all. One sequence keeps
+  // its 16-row (wide_tree_rows) tree. Above 16 --slots goes to 16. head_rows: the rows logits_d / picks / HeadCands hold.
+  int step_rows = 16;
+  int head_rows = 16;
+  // Up to four sequences keep 16 rows: measured on 4x B60, 4 x 8 rows (27.5 ms) yields no more than 4 x 4 (21.7 ms).
+  static constexpr int kWideFrom = 5;
+  int step_rows_for(int sequences) const { return sequences >= kWideFrom ? step_rows : 16; }
+  bool step_graph_new = false;  // the last run recorded its step graph (step_recorded: not a step time), step_rows > 16 only
+  double cost_c0 = 16.0, cost_c1 = 0.36;  // spec_cost: ms = c0 + c1 x rows (XEN_MUSE_STEP_COST="c0,c1")
   int copy_max_rows = 16;
   bool logits_on_device = false;
   bool verify_logits_in_gu = false;
@@ -649,11 +659,35 @@ struct EngineModel::Impl {
     }
   }
 
+  // A snapshot's bytes of one card, in pinned host memory: the save after a prompt chunk (and a restore) runs at the link's rate, and on the
+  // four cards at once; from pageable memory it went through the driver's staging copy (~25 ms per chunk).
+  struct PinnedBytes {
+    Fabric *f = nullptr;
+    uint8_t *p = nullptr;
+    size_t n = 0;
+    PinnedBytes() = default;
+    PinnedBytes(const PinnedBytes &) = delete;
+    PinnedBytes &operator=(const PinnedBytes &) = delete;
+    PinnedBytes(PinnedBytes &&o) noexcept : f(o.f), p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)) {}
+    ~PinnedBytes() { clear(); }
+    void clear() {
+      if (p) f->release(p);
+      p = nullptr, n = 0;
+    }
+    void resize(Fabric &fab, size_t bytes) {
+      clear();
+      f = &fab;
+      p = static_cast<uint8_t *>(fab.alloc_host(bytes));
+      n = bytes;
+    }
+    uint8_t *data() const { return p; }
+    size_t size() const { return n; }
+  };
   // Prefix-cache snapshots (host RAM, 0 GPU VRAM): per-card sliding-layer KV rings (+ DFlash-2 context rings).
   struct Snap {
     int64_t pos = 0;
     int slot = -1;
-    std::array<std::vector<uint8_t>, 4> host;
+    std::array<PinnedBytes, 4> host;
   };
   std::vector<Snap> snaps;
   std::array<size_t, 4> snap_card_bytes{};
@@ -784,7 +818,13 @@ struct EngineModel::Impl {
     stats.rows_max = 1;
     max_ctx = std::max<int64_t>(2, opts.context);
     if (max_ctx > INT32_MAX - 64) fail("context " + std::to_string(max_ctx) + " exceeds 32-bit position limit");
-    if (opts.slots < 1 || opts.slots > 8) fail("slots must be in 1..8 (got " + std::to_string(opts.slots) + ")");
+    step_rows = opts.drafter_dir.empty() ? 16 : step_rows_env();
+    if (const char *ce = std::getenv("XEN_MUSE_STEP_COST"); ce && *ce) {
+      double a = 0, b = 0;
+      if (std::sscanf(ce, "%lf,%lf", &a, &b) == 2 && a > 0 && b >= 0) cost_c0 = a, cost_c1 = b;
+    }
+    const int slots_lim = step_rows > 16 ? 16 : 8;
+    if (opts.slots < 1 || opts.slots > slots_lim) fail("slots must be in 1.." + std::to_string(slots_lim) + " (got " + std::to_string(opts.slots) + ")");
     num_slots = opts.slots;
     pos.assign(static_cast<size_t>(num_slots), 0);
     tree_parents_.resize(static_cast<size_t>(num_slots));
@@ -826,7 +866,7 @@ struct EngineModel::Impl {
         mlp_il_max = std::max(mlp_il_max, mlp_il[static_cast<size_t>(c)]);
         mlp_il_min = std::min(mlp_il_min, mlp_il[static_cast<size_t>(c)]);
       }
-      rows_max = std::max({1, std::min(2048, opts.prefill_chunk), num_slots, opts.drafter_dir.empty() ? 1 : 16});
+      rows_max = std::max({1, std::min(2048, opts.prefill_chunk), num_slots, opts.drafter_dir.empty() ? 1 : step_rows});
       stats.rows_max = rows_max;
       {
         const char *pe = std::getenv("XEN_MUSE_PARTS");
@@ -898,12 +938,12 @@ struct EngineModel::Impl {
       if (cs[static_cast<size_t>(c)].head.w) kernels::w4_set_cached(cs[static_cast<size_t>(c)].head.w);
     }
     if (!row_split) {
-      cands = std::make_unique<arch::HeadCands>(fab, cfg.vocab / C, wide_tree_rows);
+      cands = std::make_unique<arch::HeadCands>(fab, cfg.vocab / C, head_rows);
       if (const char *gs = std::getenv("XEN_GPU_SAMPLE"); !gs || std::string(gs) != "0") {
         gpu_sampler = std::make_unique<arch::TpGpuSampler>();
         std::vector<sycl::queue *> qs;
         for (int c = 0; c < C; ++c) qs.push_back(&fab.compute(static_cast<size_t>(c)));
-        gpu_sampler->init(qs, std::min(wide_tree_rows, arch::TpGpuSampler::kMaxRows));
+        gpu_sampler->init(qs, std::min(head_rows, arch::TpGpuSampler::kMaxRows));
       }
     }
     {
@@ -937,7 +977,7 @@ struct EngineModel::Impl {
         if (w.mlp_gu4.corr && w.mlp_gu4.k == D) {
           kernels::onednn_qat_g256_gemm(q, m, w.mlp_gu4.n, w.mlp_gu4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr, S.gu_f, 2 * Il);
         }
-        if (S.head4.corr && S.head4.k == D && m <= wide_tree_rows) {
+        if (S.head4.corr && S.head4.k == D && m <= head_rows) {
           kernels::onednn_qat_g256_gemm(q, m, S.head4.n, S.head4.k, S.qat_aq, S.qat_sa, S.qat_rs, S.head4.w, S.head4.s, S.head4.corr, S.logits_d, S.head4.n);
         }
         if (w.o4.corr) {
@@ -955,7 +995,7 @@ struct EngineModel::Impl {
       for (int c = 0; c < C; ++c) {
         if (qat_full || m_warm > 32) warm_m(c, m_warm);
         if (qat_full) {
-          const int w_max = std::min(m_warm, (dflash && num_slots > 1) ? 16 : num_slots);
+          const int w_max = std::min(m_warm, (dflash && num_slots > 1) ? step_rows : num_slots);
           for (int wm = 1; wm <= w_max; ++wm) warm_m(c, wm);
           if (dflash && num_slots == 1) {
             if (m_warm >= 8) warm_m(c, 8);
@@ -1531,7 +1571,8 @@ struct EngineModel::Impl {
     dop.threads = opts.threads;
     dop.vocab = (!mix_on && opts.draft_vocab > 0) ? opts.draft_vocab : 0;
     dop.slots = num_slots;
-    dop.rows = wide_tree_rows;   // 16 normally, or 17..32 for wide-tree verify feature capture
+    head_rows = std::max(wide_tree_rows, step_rows);
+    dop.rows = head_rows;   // 16 normally, or 17..32 for wide-tree verify feature capture
     dop.prefill_rows = rows_max;
     dop.ctx_defer = 0;
     dop.conf_cut = opts.drafter_cut;
@@ -1712,10 +1753,10 @@ struct EngineModel::Impl {
       S.qkvg_f = alloc<float>(c, R * (2 * QDl + 2 * KVDl));
       S.o_f = alloc<float>(c, R * D);
       S.gu_f = alloc<float>(c, R * 2 * Il);
-      // a verify's head runs on up to wide_tree_rows (16..32) in logits_d (long copy-lookup steps > wide_tree_rows alias gu_f)
+      // a verify's head runs on up to head_rows (16..32) in logits_d (long copy-lookup steps > head_rows alias gu_f)
       const int Vl = row_split ? V : V / C;
-      const int v_max = std::max({16, wide_tree_rows, copy_max_rows});
-      S.logits_d = alloc<float>(c, static_cast<size_t>(std::max(Vl, wide_tree_rows * Vl)));
+      const int v_max = std::max({16, head_rows, copy_max_rows});
+      S.logits_d = alloc<float>(c, static_cast<size_t>(std::max(Vl, head_rows * Vl)));
       S.ids_d = alloc<int32_t>(c, static_cast<size_t>(rows_max));
       S.pos_word_d = alloc<int32_t>(c, 1);
       S.picks_d = alloc<int32_t>(c, static_cast<size_t>(v_max));
@@ -1723,22 +1764,22 @@ struct EngineModel::Impl {
       S.tree_rec_d = alloc<int32_t>(c, kernels::kSegRec);
       S.tree_depths_d = alloc<int32_t>(c, static_cast<size_t>(wide_tree_rows));
       S.tree_ancm_d = alloc<uint32_t>(c, static_cast<size_t>(wide_tree_rows));
-      S.path_d = alloc<int32_t>(c, 16 * 8);
-      S.seg_rec_d = alloc<int32_t>(c, 8 * kernels::kSegRec);
-      S.row_slots_d = alloc<int32_t>(c, 16);
-      S.row_pos_d = alloc<int32_t>(c, 16);
-      S.row_rope_pos_d = alloc<int32_t>(c, 16);
+      S.path_d = alloc<int32_t>(c, static_cast<size_t>(16 * std::max(8, num_slots)));
+      S.seg_rec_d = alloc<int32_t>(c, static_cast<size_t>(std::max(8, num_slots) * kernels::kSegRec));
+      S.row_slots_d = alloc<int32_t>(c, static_cast<size_t>(step_rows));
+      S.row_pos_d = alloc<int32_t>(c, static_cast<size_t>(step_rows));
+      S.row_rope_pos_d = alloc<int32_t>(c, static_cast<size_t>(step_rows));
       sycl::queue &qc = fab.compute(static_cast<size_t>(c));
       S.ids_h = sycl::malloc_host<int32_t>(static_cast<size_t>(v_max), qc);
       S.pos_h = sycl::malloc_host<int32_t>(1, qc);
       S.tree_rec_h = sycl::malloc_host<int32_t>(kernels::kSegRec, qc);
       S.tree_depths_h = sycl::malloc_host<int32_t>(static_cast<size_t>(wide_tree_rows), qc);
       S.tree_ancm_h = sycl::malloc_host<uint32_t>(static_cast<size_t>(wide_tree_rows), qc);
-      S.path_h = sycl::malloc_host<int32_t>(16 * 8, qc);
-      S.seg_rec_h = sycl::malloc_host<int32_t>(8 * kernels::kSegRec, qc);
-      S.row_slots_h = sycl::malloc_host<int32_t>(16, qc);
-      S.row_pos_h = sycl::malloc_host<int32_t>(16, qc);
-      S.row_rope_pos_h = sycl::malloc_host<int32_t>(16, qc);
+      S.path_h = sycl::malloc_host<int32_t>(static_cast<size_t>(16 * std::max(8, num_slots)), qc);
+      S.seg_rec_h = sycl::malloc_host<int32_t>(static_cast<size_t>(std::max(8, num_slots) * kernels::kSegRec), qc);
+      S.row_slots_h = sycl::malloc_host<int32_t>(static_cast<size_t>(step_rows), qc);
+      S.row_pos_h = sycl::malloc_host<int32_t>(static_cast<size_t>(step_rows), qc);
+      S.row_rope_pos_h = sycl::malloc_host<int32_t>(static_cast<size_t>(step_rows), qc);
       S.picks_h = sycl::malloc_host<int32_t>(static_cast<size_t>(v_max), qc);
       S.vals_h = sycl::malloc_host<float>(static_cast<size_t>(v_max), qc);
       if (!S.ids_h || !S.pos_h || !S.tree_rec_h || !S.tree_depths_h || !S.tree_ancm_h || !S.path_h || !S.seg_rec_h ||
@@ -1763,8 +1804,8 @@ struct EngineModel::Impl {
         S.df_ykv = alloc<float>(c, R * 2 * static_cast<size_t>(dflash->config().kv_heads) * 128);
       }
     }
-    row_host.assign(static_cast<size_t>(wide_tree_rows) * V, 0.0f);
-    picks_host.assign(static_cast<size_t>(std::max({16, wide_tree_rows, copy_max_rows})), 0);
+    row_host.assign(static_cast<size_t>(head_rows) * V, 0.0f);
+    picks_host.assign(static_cast<size_t>(std::max({16, head_rows, copy_max_rows})), 0);
   }
 
   void lane_init() {
@@ -2067,7 +2108,7 @@ struct EngineModel::Impl {
   };
 
   // Run one forward pass: either a single-slot prefill / --slots 1 step (multi_slot=false) or a batched multi-slot
-  // decode / speculative verify of n_segs segments x seg_m rows (multi_slot=true, n_segs * seg_m <= 16).
+  // decode / speculative verify of n_segs segments x seg_m rows (multi_slot=true, n_segs * seg_m <= step_rows).
   void run(const RunSpec &sp) {
     const int D = cfg.hidden, H = cfg.heads, HD = cfg.head_dim, V = cfg.vocab;
     const bool tp_col = (C > 1 && !row_split);
@@ -2083,7 +2124,7 @@ struct EngineModel::Impl {
     PartSwap pswap(*this, parted);
     const int rows = sp.n_segs * sp.seg_m;
     if (rows < 1 || rows > rows_max) fail("run: rows " + std::to_string(rows) + " outside 1.." + std::to_string(rows_max));
-    if (sp.multi_slot && (sp.n_segs < 1 || sp.n_segs > 8 || sp.seg_m < 1 || sp.seg_m > 16 || rows > 16))
+    if (sp.multi_slot && (sp.n_segs < 1 || sp.n_segs > (step_rows > 16 ? 16 : 8) || sp.seg_m < 1 || sp.seg_m > 16 || rows > step_rows))
       fail("run: invalid multi_slot shape " + std::to_string(sp.n_segs) + "x" + std::to_string(sp.seg_m));
     const int64_t pos0_single = sp.multi_slot ? 0 : pos[static_cast<size_t>(sp.slot0)];
     const bool rs = row_split && rows > 1;
@@ -2096,7 +2137,7 @@ struct EngineModel::Impl {
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     auto sync_q = [&](int c) { fab.compute(static_cast<size_t>(c)).wait(); };
     auto t_step0 = now(), t0 = t_step0;
-    const bool use_graph = sp.decode_head && graphs_on && rows <= wide_tree_rows && !rs && !do_p && !debug && !mix_on &&
+    const bool use_graph = sp.decode_head && graphs_on && rows <= head_rows && !rs && !do_p && !debug && !mix_on &&
                            (!sp.img_spans || sp.img_spans->empty()) &&
                            (sp.multi_slot || pos0_single > 0);
     for (int c = 0; c < C; ++c) {
@@ -2131,7 +2172,7 @@ struct EngineModel::Impl {
         q.memcpy(S.seg_rec_d, S.seg_rec_h, static_cast<size_t>(sp.n_segs) * kernels::kSegRec * sizeof(int32_t));
       } else {
         const int32_t pos32 = static_cast<int32_t>(pos0_single + r0);
-        if (sp.decode_head && cnt <= std::max({16, wide_tree_rows, copy_max_rows}) && !rs) {
+        if (sp.decode_head && cnt <= std::max({16, head_rows, copy_max_rows}) && !rs) {
           std::memcpy(S.ids_h, sp.tokens + r0, static_cast<size_t>(cnt) * sizeof(int32_t));
           S.pos_h[0] = pos32;
           q.memcpy(S.ids_d, S.ids_h, static_cast<size_t>(cnt) * sizeof(int32_t));
@@ -2749,7 +2790,7 @@ struct EngineModel::Impl {
     if (tap0) tap("res_final", L.res, static_cast<size_t>(L.rows_c) * D, true);
     if (do_p) { sync_q(lr); t0 = now(); }
       if (sp.decode_head) {
-        const bool use_gu_logits = (rows > wide_tree_rows);
+        const bool use_gu_logits = (rows > head_rows);
         if (use_gu_logits && rows > copy_max_rows)
           fail("run: decode_head rows " + std::to_string(rows) + " exceed copy_max_rows " + std::to_string(copy_max_rows));
         if (tp_col) {
@@ -2783,6 +2824,7 @@ struct EngineModel::Impl {
     if (use_graph) {
       const StepGraphKey gkey{sp.n_segs, sp.seg_m, sp.feat_mode, pf_parity & 1u, sp.is_tree, qat_used(rows), sp.multi_slot, sp.multi_slot ? -1 : sp.slot0};
       auto git = step_graphs.find(gkey);
+      step_graph_new = git == step_graphs.end();
       bool replayed = false;
       if (git == step_graphs.end()) {
         namespace sx = sycl::ext::oneapi::experimental;
@@ -2798,7 +2840,7 @@ struct EngineModel::Impl {
           ent.par_delta = pf_parity - par0;
           for (int c = 0; c < C; ++c) ent.exec.push_back(gs[static_cast<size_t>(c)].finalize());
           pf_parity = par0;
-          if (step_graphs.size() >= 64) { for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait(); step_graphs.clear(); }
+          if (step_graphs.size() >= (step_rows > 16 ? 128u : 64u)) { for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait(); step_graphs.clear(); }
           git = step_graphs.emplace(gkey, std::move(ent)).first;
           rec_ok = true;
           if (!graphs_logged) {
@@ -2833,7 +2875,7 @@ struct EngineModel::Impl {
       const int fT = fetch_arm;
       fetch_arm = -1;
       fetch_done = 0;
-      if (cands && fT > 0 && rows <= wide_tree_rows) {
+      if (cands && fT > 0 && rows <= head_rows) {
         std::vector<const float *> lptrs(static_cast<size_t>(C));
         for (int c = 0; c < C; ++c) lptrs[static_cast<size_t>(c)] = cs[static_cast<size_t>(c)].logits_d;
         cands->submit(lptrs, rows, fT);
@@ -2866,7 +2908,7 @@ struct EngineModel::Impl {
       if (do_p) { auto t1 = now(); PA.head_ms += ms(t0, t1); PA.step_card_ms += ms(t_step0, t1); PA.steps += 1; PA.rows_sum += rows; }
       picks_n = rows;
       logits_on_device = true;
-      verify_logits_in_gu = (rows > wide_tree_rows);
+      verify_logits_in_gu = (rows > head_rows);
       return;
     }
     if (tp_col) {
@@ -2907,6 +2949,12 @@ struct EngineModel::Impl {
   }
 };
 
+int step_rows_env() {
+  const char *e = std::getenv("XEN_MUSE_STEP_ROWS");
+  const int v = e ? std::atoi(e) : 16;
+  return v >= 32 ? 32 : 16;  // the drafter head kernel w4a16_gemm_rows takes 1..32 rows
+}
+
 EngineModel::EngineModel(Fabric &fab, const std::string &model_dir, const EngineOptions &opts) : impl_(std::make_unique<Impl>(fab, model_dir, opts)) {}
 EngineModel::~EngineModel() {
   if (impl_ && impl_->prof) {
@@ -2930,9 +2978,9 @@ const EngineStats &EngineModel::stats() const { return impl_->stats; }
 int EngineModel::slots() const { return impl_->num_slots; }
 int64_t EngineModel::capacity() const { return impl_->max_ctx; }
 int64_t EngineModel::vocab() const { return impl_->cfg.vocab; }
-int EngineModel::max_rows() const { return impl_->dflash ? impl_->wide_tree_rows : impl_->num_slots; }
+int EngineModel::max_rows() const { return impl_->dflash ? impl_->head_rows : impl_->num_slots; }
 int EngineModel::step_rows_at(int sequences) const {
-  return impl_->dflash ? (sequences == 1 ? impl_->wide_tree_rows : 16) : impl_->num_slots;
+  return impl_->dflash ? (sequences == 1 ? impl_->wide_tree_rows : impl_->step_rows_for(sequences)) : impl_->num_slots;
 }
 int EngineModel::seg_rows_max() const { return impl_->dflash ? impl_->wide_tree_rows : 1; }
 int EngineModel::lookup_seg_rows_max() const { return (impl_->dflash && impl_->copy_max_rows > 16) ? impl_->copy_max_rows : 0; }
@@ -2952,7 +3000,7 @@ int EngineModel::draft_depth(int sequences) const {
   if (!impl_->dflash || sequences < 1 || sequences > impl_->num_slots) return 0;
   if (sequences == 1 && impl_->wide_tree_rows > 16 && impl_->opts.drafter_depth >= 15 && impl_->drafter_depth_max >= 15)
     return impl_->wide_tree_rows - 1;
-  const int cap = std::max(0, 16 / sequences - 1);
+  const int cap = std::max(0, impl_->step_rows_for(sequences) / sequences - 1);
   return std::max(0, std::min({impl_->opts.drafter_depth, impl_->drafter_depth_max, cap}));
 }
 int64_t EngineModel::kv_ahead(int depth) const {
@@ -3027,9 +3075,9 @@ int EngineModel::snap_save(int slot) {
     try {
       for (int c = 0; c < impl_->C; ++c) {
         if (s.host[static_cast<size_t>(c)].size() != impl_->snap_card_bytes[static_cast<size_t>(c)])
-          s.host[static_cast<size_t>(c)].resize(impl_->snap_card_bytes[static_cast<size_t>(c)]);
+          s.host[static_cast<size_t>(c)].resize(impl_->fab, impl_->snap_card_bytes[static_cast<size_t>(c)]);
       }
-    } catch (const std::bad_alloc &) {
+    } catch (const std::exception &) {  // no pinned memory left
       for (int c = 0; c < impl_->C; ++c) s.host[static_cast<size_t>(c)].clear();
       return -1;
     }
@@ -3328,14 +3376,21 @@ std::vector<int32_t> EngineModel::first_drafts(int slot, int32_t first, int dept
   return d;
 }
 
+// Both known only with XEN_MUSE_STEP_ROWS > 16: at 16 the depth stays draft_depth(n), as before.
+bool EngineModel::step_recorded() const { return impl_->step_rows > 16 && impl_->step_graph_new; }
+double EngineModel::spec_cost(int sequences, int rows) const {
+  return impl_->step_rows > 16 && sequences >= Impl::kWideFrom ? impl_->cost_c0 + impl_->cost_c1 * sequences * rows : 0.0;
+}
+
 void EngineModel::verify(const std::vector<SpecSeg> &segs) {
   if (!impl_->dflash) fail("verify without a drafter");
+  impl_->step_graph_new = false;
   const int N = static_cast<int>(segs.size());
   if (N < 1 || N > impl_->num_slots) fail("verify: " + std::to_string(N) + " segments outside 1.." + std::to_string(impl_->num_slots));
   const int sr = segs[0].rows;
   const bool long_chain = (N == 1 && !segs[0].parent && sr > 16 && sr <= std::max(impl_->copy_max_rows, impl_->wide_tree_rows));
   const bool wide_tree = (N == 1 && segs[0].parent != nullptr && sr > 16 && sr <= impl_->wide_tree_rows);
-  if (!long_chain && !wide_tree && (sr < 1 || sr > 16 || N * sr > 16))
+  if (!long_chain && !wide_tree && (sr < 1 || sr > 16 || N * sr > impl_->step_rows))
     fail("verify: invalid segment shape " + std::to_string(N) + "x" + std::to_string(sr));
   uint32_t seen = 0;
   std::vector<int> vslots(static_cast<size_t>(N));
@@ -3475,7 +3530,7 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
     }
     return out;
   }
-  if (R < 1 || (!wide_tree && total_R > 16) || (wide_tree && total_R > impl_->wide_tree_rows)) fail("accept: invalid verify rows");
+  if (R < 1 || (!wide_tree && total_R > impl_->step_rows) || (wide_tree && total_R > impl_->wide_tree_rows)) fail("accept: invalid verify rows");
   const int ctx_R = wide_tree ? 16 : R;
   const int stage_n = wide_tree ? ctx_R : total_R;
   int feat_map[arch::DFlash::kRows] = {};
@@ -3551,7 +3606,7 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
     }
     if (block < 2) block = 0;
     const int run_n = ib - ia;
-    const int g = block > 0 ? std::max(1, 16 / block) : run_n;
+    const int g = block > 0 ? std::max(1, impl_->step_rows / block) : run_n;
     for (int i0 = 0; i0 < run_n; i0 += g) {
       const int i1 = std::min(run_n, i0 + g);
       std::vector<arch::DFlash::Seg> part;
