@@ -27,6 +27,7 @@
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/kernels/residual/muse_pair_norm.hpp"
 #include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -428,7 +429,8 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     q.memset(cd.h, 0, R * ipc_ * 2);
     q.memset(cd.rec, 0, k::kMaxSegs * k::kSegRec * 4);
     cd.wire.error = static_cast<uint32_t *>(dev(64));
-    cd.wire.spin_backoff = fab.spin_backoff();
+    const uint32_t local = opt.local_poll && !fab.host_staged() ? k::kWireLocalSlots : 0u;
+    cd.wire.spin_backoff = fab.spin_backoff() | local;
     q.memset(cd.wire.error, 0, 64);
     if (C > 1) {  // TP1: no wire (the sums are the card's own partials, the top-k its own list)
       const size_t tw_words = C == 4 ? k::kDfTopkWireWords4 : k::kDfTopkWireWords;  // two hops at four cards
@@ -441,7 +443,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     cd.tw.step = static_cast<int32_t *>(dev(64));
     q.memset(cd.tw.step, 0, 64);
     cd.tw.error = cd.wire.error + 1;  // its own word (wire_error: bit 0 the sums, bit 1 the top-k merge)
-    cd.tw.spin_backoff = fab.spin_backoff();
+    cd.tw.spin_backoff = fab.spin_backoff() | local;
     if (opt.ctx_defer > 0) {  // the deferred context's rows, scratch and many-row wire
       const size_t B = static_cast<size_t>(opt.ctx_defer);
       cd.backlog = static_cast<bf16 *>(dev(NS * B * fcols_ * 2));
@@ -918,6 +920,10 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     // kOwnerSumRows (32) threshold so small batches use 1-launch WireQuad instead of 6-7 copy/flag/take commands.
     const int own_min = util::dflash_owner_sum_min_rows(fab_.host_staged(), wire_bf16_, fab_.host_tuning().small_mail);
     const bool use_own = C == 4 && rows >= own_min;
+    if (!use_own && opt_.rs_wire && C == 4 && H == 6656 && !fab_.host_staged() && !cd.wire.quad.hop1_inbox[static_cast<size_t>(cd.wire.quad.card)] && wire_of(cd) == &cd.wire) {
+      k::muse_pair_reduce_rs(q, rows, H, cd.part, cd.wire, parity, cd.*out);
+      return;
+    }
     if (!use_own) {
       k::pair_reduce(q, rows, H, cd.part, wire_of(cd), parity, cd.*out);
       return;

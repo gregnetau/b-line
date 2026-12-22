@@ -129,6 +129,13 @@ struct EngineModel::Impl {
     return cut;
   }
   static size_t lane_flag_off(int hop, int par, int lane) { return static_cast<size_t>(((hop * 2 + par) * 8 + lane) * 4); }
+  // the reduce-scatter exchange's flags follow: one per source card
+  static size_t rs_flag_off(int hop, int par, int lane, int src) { return 128 + static_cast<size_t>((((hop * 2 + par) * 8 + lane) * 4 + src) * 4); }
+  static constexpr size_t kLaneFlagWords = 128 + 2 * 2 * 8 * 4 * 4;
+  static bool env_on(const char *name) {
+    const char *e = std::getenv(name);
+    return e && std::string(e) == "1";
+  }
   std::array<int, 4> mlp_il = {0, 0, 0, 0};     // per-card intermediate width (256-aligned; TP4: 5120,5120,4864,4864)
   std::array<int, 4> mlp_i_off = {0, 0, 0, 0};  // per-card intermediate offset into [0, cfg.intermediate)
   int mlp_il_max = 0, mlp_il_min = 0;
@@ -1517,6 +1524,8 @@ struct EngineModel::Impl {
     }
     dop.wide = 1;    // the 16-row block of the Muse assistant (kStepRows16)
     dop.tree_wide = std::clamp(opts.drafter_tree_wide, 1, wide_tree_rows - 1);
+    dop.rs_wire = env_on("XEN_MUSE_RS");
+    dop.local_poll = env_on("XEN_MUSE_LOCAL_POLL");
     dop.profile = (std::getenv("XEN_DFLASH_PROF") != nullptr);
     arch::DFlashTarget tg;
     tg.hidden = cfg.hidden;
@@ -1765,12 +1774,12 @@ struct EngineModel::Impl {
         L.recv1[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
         L.recv2[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
       }
-      L.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 2 * 2 * 8 * 4 * 4));
+      L.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), kLaneFlagWords * 4));
       L.tab = alloc<uint32_t>(c, tab.size());
       L.pos = alloc<int32_t>(c, 8);
       sycl::queue &qc = fab.compute(static_cast<size_t>(c));
       qc.memcpy(L.tab, tab.data(), tab.size() * 4).wait();
-      qc.memset(L.flags, 0, 2 * 2 * 8 * 4 * 4).wait();
+      qc.memset(L.flags, 0, kLaneFlagWords * 4).wait();
       L.side = std::make_unique<sycl::queue>(fab.card_context(static_cast<size_t>(c)), fab.device(static_cast<size_t>(c)), Fabric::queue_props(false));
     }
     std::fprintf(stderr, "muse: TP4 prefill lane exchange on: %d lanes, blob %zu B/row\n", lane_n, B);
@@ -1882,8 +1891,9 @@ struct EngineModel::Impl {
       S.wire.error = S.error;
       S.wire.rows_max = rows_max;
       S.wire.n_max = wn;
-      S.wire.spin_backoff = fab.spin_backoff();
+      S.wire.spin_backoff = fab.spin_backoff() | (env_on("XEN_MUSE_LOCAL_POLL") && !fab.host_staged() ? kernels::kWireLocalSlots : 0u);
       S.wire.i8 = i8_on;
+      S.wire.rs = C == 4 && i8_on && env_on("XEN_MUSE_RS") && !fab.host_staged();
       S.wire.bf16 = bf16_on;
       kernels::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), rows_max, wn, S.inbox, C).wait();
       if (S.hop1_inbox) kernels::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), rows_max, wn, S.hop1_inbox, 2).wait();
@@ -2139,8 +2149,31 @@ struct EngineModel::Impl {
       auto aqp = [&](int c, int r0) { return cs[static_cast<size_t>(c)].qat_aq + static_cast<size_t>(r0) * maxK(c); };
       auto sap = [&](int c, int r0) { return cs[static_cast<size_t>(c)].qat_sa + static_cast<size_t>(r0) * (maxK(c) / 256); };
       auto rsp = [&](int c, int r0) { return cs[static_cast<size_t>(c)].qat_rs + static_cast<size_t>(r0) * (((maxK(c) / 256) + 15) & ~static_cast<size_t>(15)); };
+      // XEN_MUSE_PF_RS=1: the lanes' all-reduce as reduce-scatter + all-gather over the four cards (default: two full pair hops)
+      static const bool rs_on = env_on("XEN_MUSE_PF_RS");
+      const bool rs_x = rs_on && C == 4 && D % 512 == 0 && !fab.host_staged();
+      auto rs_send = [&](int c, int hop, int i, int r0, int m, uint32_t use, const uint8_t *src, sycl::event e) {
+        LaneCard &L = lx[static_cast<size_t>(c)];
+        const int par = static_cast<int>(use & 1u);
+        const size_t qb = static_cast<size_t>(m) * (B / 4), at = static_cast<size_t>(r0) * B;
+        for (int k = 1; k < 4; ++k) {  // c ^ 1, c ^ 2, c ^ 3: at any time the four cards' copies go to four different cards
+          const int p = c ^ k;
+          LaneCard &P = lx[static_cast<size_t>(p)];
+          e = L.side->memcpy((hop ? P.recv2[par] : P.recv1[par]) + at + static_cast<size_t>(c) * qb, src + at + static_cast<size_t>(hop ? c : p) * qb, qb, e);
+          L.side->memcpy(P.flags + rs_flag_off(hop, par, i, c), L.tab + static_cast<size_t>(use % 4094u + 1u) * 4, 16);
+        }
+        return e;
+      };
       auto send1 = [&](int c, int i, int r0, int m, uint32_t use) {
         CardState &S = cs[static_cast<size_t>(c)];
+        if (rs_x) {
+          LaneCard &L = lx[static_cast<size_t>(c)];
+          sycl::event e = kernels::muse_rs_quant(fab.compute(static_cast<size_t>(c)), S.o_f + static_cast<size_t>(r0) * D, m, D, c,
+                                                 L.send1 + static_cast<size_t>(r0) * B, L.have1[i] ? &L.ev1[i] : nullptr);
+          L.ev1[i] = rs_send(c, 0, i, r0, m, use, L.send1, e);
+          L.have1[i] = true;
+          return;
+        }
         LaneCard &L = lx[static_cast<size_t>(c)], &P = lx[static_cast<size_t>(c ^ 1)];
         const int par = static_cast<int>(use & 1u);
         const uint32_t val = use % 4094u + 1u;
@@ -2156,6 +2189,14 @@ struct EngineModel::Impl {
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const int par = static_cast<int>(use & 1u);
         const uint32_t val = use % 4094u + 1u;
+        if (rs_x) {
+          kernels::muse_lane_wait3(q, L.flags + rs_flag_off(0, par, i, 0), c, val, lane_err(c));
+          sycl::event e = kernels::muse_rs_sum(q, S.o_f + static_cast<size_t>(r0) * D, m, D, c, L.recv1[par] + static_cast<size_t>(r0) * B,
+                                               L.send2 + static_cast<size_t>(r0) * B, L.have2[i] ? &L.ev2[i] : nullptr);
+          L.ev2[i] = rs_send(c, 1, i, r0, m, use, L.send2, e);
+          L.have2[i] = true;
+          return;
+        }
         kernels::muse_lane_wait(q, L.flags + lane_flag_off(0, par, i), val, lane_err(c));
         sycl::event e2 = kernels::muse_lane_pair_requant(q, m, D, L.send1 + static_cast<size_t>(r0) * B, L.recv1[par] + static_cast<size_t>(r0) * B,
                                                          L.send2 + static_cast<size_t>(r0) * B, L.have2[i] ? &L.ev2[i] : nullptr);
@@ -2169,6 +2210,14 @@ struct EngineModel::Impl {
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const int par = static_cast<int>(use & 1u);
         const uint32_t val = use % 4094u + 1u;
+        if (rs_x) {
+          kernels::muse_lane_wait3(q, L.flags + rs_flag_off(1, par, i, 0), c, val, lane_err(c));
+          kernels::muse_rs_post_norm_rmsnorm_qat(
+              q, L.send2 + static_cast<size_t>(r0) * B, L.recv2[par] + static_cast<size_t>(r0) * B, c, S.res + static_cast<size_t>(r0) * D, tl.post, tl.next, D,
+              cfg.post_norm_eps, cfg.rms_eps, m, tl.centered, tl.write_xn ? S.xn + static_cast<size_t>(r0) * D : nullptr,
+              tl.qat ? aqp(c, r0) : nullptr, tl.qat ? sap(c, r0) : nullptr, tl.qat ? rsp(c, r0) : nullptr, ng_pad_D);
+          return;
+        }
         kernels::muse_lane_wait(q, L.flags + lane_flag_off(1, par, i), val, lane_err(c));
         kernels::muse_lane_post_norm_rmsnorm_qat(
             q, L.send2 + static_cast<size_t>(r0) * B, L.recv2[par] + static_cast<size_t>(r0) * B, S.res + static_cast<size_t>(r0) * D, tl.post, tl.next, D,

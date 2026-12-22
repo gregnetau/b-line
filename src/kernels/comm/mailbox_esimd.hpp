@@ -31,6 +31,7 @@ inline constexpr auto kUc = esimd::properties{esimd::cache_hint_L1<esimd::cache_
 // When non-zero, ramps 64 -> 128 -> 256 -> ... -> max_backoff GT cycles via rdtsc so polling host-pinned
 // memory does not emit continuous zero-backoff PCIe Memory Read traffic while waiting.
 inline void spin_pause(uint32_t &delay, uint32_t max_backoff) SYCL_ESIMD_FUNCTION {
+  max_backoff &= ~kWireLocalSlots;
   if (max_backoff == 0u) return;
   if (delay == 0u) delay = max_backoff < 64u ? max_backoff : 64u;
   const uint64_t tb = esimd::rdtsc();
@@ -38,6 +39,12 @@ inline void spin_pause(uint32_t &delay, uint32_t max_backoff) SYCL_ESIMD_FUNCTIO
   }
   const uint32_t next = delay << 1;
   delay = (next > delay && next < max_backoff) ? next : max_backoff;
+}
+
+// Between two polls of a slot: the system fence, unless the wire says that its slots are in this card's own memory (kWireLocalSlots).
+inline void poll_fence(uint32_t spin_backoff) SYCL_ESIMD_FUNCTION {
+  if (spin_backoff & kWireLocalSlots) return;
+  esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
 }
 
 // The card that finishes chunk `chunk` (both cards agree; alternate chunks balance the work).
@@ -59,7 +66,7 @@ inline esimd::simd<uint32_t, N> mail_take(uint32_t *slot, uint32_t empty, uint64
     uint32_t delay = 0;
     while (!ok) {
       spin_pause(delay, spin_backoff);
-      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+      poll_fence(spin_backoff);
       got = esimd::block_load<uint32_t, N>(slot, kUc);
       ok = !(got == empty).any();
       if (!ok && esimd::rdtsc() - t0 > wait_cycles) break;

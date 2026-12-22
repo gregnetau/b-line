@@ -134,6 +134,10 @@ struct OwnerSumCopy {
   bool host_staged() const { return flags.on() && flags.host_staged; }
   bool pair_direct() const { return pair_recv[0] && pair_recv[1] && pair_recv[2] && pair_recv[3]; }
 };
+// A flag in a wire's spin_backoff: every slot this card polls lies in its own memory (never set on a host-staged fabric). Its uncached loads see
+// the peer's stores without the system fence, which costs a few us per hop; the fence stays wherever the flag is not set.
+inline constexpr uint32_t kWireLocalSlots = 1u << 31;
+
 struct PairWire {
   uint32_t *inbox = nullptr;       // this card's (peer-written), 2 x 8 x n_max words
   uint32_t *peer_inbox = nullptr;  // the other card's
@@ -210,6 +214,8 @@ struct PairRowsWire {
   bool bf16 = false;
   // per-32-group symmetric int8 wire (codes + packed bf16 scales; ~47% less PCIe traffic than bf16)
   bool i8 = false;
+  // (i8, four direct-peer cards, muse_pair_post_norm_rmsnorm_qat only) the sum by one hop to each block's owner card and one back
+  bool rs = false;
   WireQuad quad{};  // four cards, as PairWire::quad (split stays two-card)
   uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles)
 };

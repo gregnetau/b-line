@@ -13,6 +13,8 @@
 #include "xenithium/util/transport.hpp"
 
 namespace xenithium::kernels {
+
+static_assert(util::kMaxSpinBackoff < kWireLocalSlots, "XEN_SPIN_BACKOFF must not reach the wire flag bit");
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;

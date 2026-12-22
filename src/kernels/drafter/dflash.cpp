@@ -584,7 +584,7 @@ void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t
         uint32_t delay = 0;
         while (!ok) {
           mail::spin_pause(delay, spin_backoff);
-          esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+          mail::poll_fence(spin_backoff);
           got = esimd::block_load<uint32_t, W>(inbox + slot, uc);
           ok = (got != kMailEmpty).all();
           if (!ok && esimd::rdtsc() - t0 > wait_cycles) break;

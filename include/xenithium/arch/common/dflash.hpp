@@ -106,6 +106,8 @@ struct DFlashOptions {
   int slots = 1;
   int rows = 0;  // block rows a pass holds (0 = kRows; the target's step rows, 16 unless 32-row steps)
   int prefill_rows = 2048;  // most prompt rows one prefill chunk captures features for
+  bool rs_wire = false;     // four cards, 6656 columns: the decode sums by kernels::muse_pair_reduce_rs (int8, one hop each way)
+  bool local_poll = false;  // direct-peer cards: poll the mailboxes without the system fence (kernels::kWireLocalSlots)
   bool profile = false;     // pass(): wait on both cards after every stage and add its wall time to stage_ms() (diagnostic)
   // A context-only pass (block_rows 0: no drafts, e.g. at depth 0 with many streams) only stashes its feature rows, up
   // to this many per slot; settle() runs them as one many-row context pass (prefill_ctx's kernels) before anything reads

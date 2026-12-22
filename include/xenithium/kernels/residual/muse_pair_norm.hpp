@@ -58,4 +58,21 @@ sycl::event muse_lane_post_norm_rmsnorm_qat(
     float pre_eps, int rows, bool pre_centered, sycl::ext::oneapi::bfloat16 *xn_out, int8_t *qat_aq, float *qat_sa,
     sycl::ext::oneapi::bfloat16 *qat_rs, int ng_pad);
 
+// ---- TP4 reduce-scatter / all-gather exchange: 1.5 x the blob per card on the links, where the two full hops take 2 x ----
+// Quarter j of the columns is summed on card j. A lane's buffers hold four quarter blobs, [quarter or source card][row][n / 4 codes, scales].
+// quant: the three other cards' quarters of part -> send (quarter j at j). Each goes to card j's recv, at this card's index.
+sycl::event muse_rs_quant(sycl::queue &q, const float *part, int rows, int n, int card, uint8_t *send, const sycl::event *dep);
+// sum: this card's own quarter (fp32) + the three received -> quantised into out (at this card's index); copied to every card's gather buffer.
+sycl::event muse_rs_sum(sycl::queue &q, const float *part, int rows, int n, int card, const uint8_t *recv, uint8_t *out, const sycl::event *dep);
+// muse_lane_wait on the three other cards' flags (flags[4 * source card]).
+sycl::event muse_lane_wait3(sycl::queue &q, uint32_t *flags, int card, uint32_t expect, uint32_t *error);
+// The epilogue with the sum from the four quarter blobs: this card's in own, the others in recv.
+sycl::event muse_rs_post_norm_rmsnorm_qat(
+    sycl::queue &q, const uint8_t *own, const uint8_t *recv, int card, sycl::ext::oneapi::bfloat16 *res, const sycl::ext::oneapi::bfloat16 *post_gain,
+    const sycl::ext::oneapi::bfloat16 *pre_gain, int n, float post_eps, float pre_eps, int rows, bool pre_centered, sycl::ext::oneapi::bfloat16 *xn_out,
+    int8_t *qat_aq, float *qat_sa, sycl::ext::oneapi::bfloat16 *qat_rs, int ng_pad);
+// The decode form for the drafter: pair_reduce's four-card sum of 6656 columns by one hop to each block's owner card and one back, int8 codes per
+// 32 columns (the slots of the same PairWire, left empty again). Every card writes the same out bits.
+sycl::event muse_pair_reduce_rs(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, sycl::ext::oneapi::bfloat16 *out);
+
 }  // namespace xenithium::kernels
