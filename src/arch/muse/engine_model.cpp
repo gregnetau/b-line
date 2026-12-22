@@ -102,6 +102,7 @@ struct EngineModel::Impl {
   // ---- TP4 prefill lane exchange: the o / down all-reduce as quantise -> copy-engine hop -> pair sum -> copy-engine hop -> fused tail,
   // software-pipelined over row lanes so the copies run under the next lane's GEMM (XEN_MUSE_PF_LANES=N, 0 = the in-kernel mailbox).
   int lane_n = 0;
+  bool lanes_ran = false;  // this run() used the lanes: lane_check() before its result is read
   size_t lane_stride_b = 0;
   uint32_t lane_use = 0;
   struct LaneCard {
@@ -111,6 +112,8 @@ struct EngineModel::Impl {
     uint32_t *tab = nullptr;    // tab[v * 4 + k] = v
     int32_t *pos = nullptr;     // wavefront: per-lane first position (device)
     std::unique_ptr<sycl::queue> side;
+    // The last payload copy out of send1 / send2 per lane: the next quantise into those rows follows it. (The send buffers have no
+    // parity copy, so one event per lane. The cuts are fixed within a call, and run() drains every card before it returns.)
     sycl::event ev1[8], ev2[8];
     bool have1[8] = {false, false, false, false, false, false, false, false};
     bool have2[8] = {false, false, false, false, false, false, false, false};
@@ -118,6 +121,30 @@ struct EngineModel::Impl {
   std::vector<LaneCard> lx;
   int wave_n = 0, wave_skew = 1;  // XEN_MUSE_PF_WAVE=N: wavefront prefill over N row lanes; XEN_MUSE_PF_SKEW = stages between lanes
   struct LaneTail { const bf16 *post; const bf16 *next; bool centered; bool qat; bool write_xn; };
+  // The lane waits' timeout word of a card: its own word of S.error (the in-kernel mailboxes use the first ones).
+  static constexpr size_t kLaneErr = 8;
+  uint32_t *lane_err(int c) { return cs[static_cast<size_t>(c)].error + kLaneErr; }
+  // After a call that used the lanes, before anything reads its result: a timed-out wait means the sums took rows that never arrived.
+  // Fatal, like every device error here (the engine thread does not catch it): no token, KV or snapshot of the call is used.
+  void lane_check() {
+    if (!lanes_ran) return;
+    lanes_ran = false;
+    std::array<uint32_t, 4> e = {0, 0, 0, 0};
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).memcpy(&e[static_cast<size_t>(c)], lane_err(c), sizeof(uint32_t));
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+    for (int c = 0; c < C; ++c)
+      if (e[static_cast<size_t>(c)] != 0) fail("prefill lane exchange: card " + std::to_string(c) + " timed out waiting for a peer card's rows");
+  }
+  // [0, rows) in at most n lanes cut at multiples of align: every lane has rows (cuts that rounding merged are dropped).
+  static std::vector<int> lane_cuts(int rows, int n, int align) {
+    std::vector<int> cut{0};
+    for (int i = 1; i < n; ++i) {
+      const int64_t x = ((static_cast<int64_t>(rows) * i / n) + align - 1) / align * align;
+      if (x > cut.back() && x < rows) cut.push_back(static_cast<int>(x));
+    }
+    cut.push_back(rows);
+    return cut;
+  }
   static size_t lane_flag_off(int hop, int par, int lane) { return static_cast<size_t>(((hop * 2 + par) * 8 + lane) * 4); }
   std::array<int, 4> mlp_il = {0, 0, 0, 0};     // per-card intermediate width (256-aligned; TP4: 5120,5120,4864,4864)
   std::array<int, 4> mlp_i_off = {0, 0, 0, 0};  // per-card intermediate offset into [0, cfg.intermediate)
@@ -1768,9 +1795,9 @@ struct EngineModel::Impl {
 
   template <class GemmFn, class TailFn>
   void lane_exchange(int rows, int D, int ng_pad_D, GemmFn &&gemm_lane, TailFn &&tail_of) {
-    const int N = std::max(1, std::min(lane_n, rows / 128));
-    std::vector<int> cut(static_cast<size_t>(N) + 1);
-    for (int i = 0; i <= N; ++i) cut[static_cast<size_t>(i)] = (i == N) ? rows : static_cast<int>(((static_cast<int64_t>(rows) * i / N) + 15) & ~int64_t{15});
+    const std::vector<int> cut = lane_cuts(rows, std::max(1, std::min(lane_n, rows / 128)), 16);
+    const int N = static_cast<int>(cut.size()) - 1;
+    lanes_ran = true;
     const uint32_t use = lane_use++;
     const int par = static_cast<int>(use & 1u);
     const uint32_t val = use % 4094u + 1u;
@@ -1788,8 +1815,8 @@ struct EngineModel::Impl {
             sycl::queue &q = fab.compute(static_cast<size_t>(c));
             gemm_lane(c, r0, m);
             sycl::event e1 = kernels::muse_lane_quant(q, S.o_f + static_cast<size_t>(r0) * D, m, D, L.send1 + static_cast<size_t>(r0) * B, L.have1[t] ? &L.ev1[t] : nullptr);
-            L.side->memcpy(P.recv1[par] + static_cast<size_t>(r0) * B, L.send1 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e1);
-            L.ev1[t] = L.side->memcpy(P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4, 16);
+            L.ev1[t] = L.side->memcpy(P.recv1[par] + static_cast<size_t>(r0) * B, L.send1 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e1);
+            L.side->memcpy(P.flags + lane_flag_off(0, par, t), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
             L.have1[t] = true;
           }
       }
@@ -1800,11 +1827,11 @@ struct EngineModel::Impl {
             CardState &S = cs[static_cast<size_t>(c)];
             LaneCard &L = lx[static_cast<size_t>(c)], &O = lx[static_cast<size_t>(c ^ 2)];
             sycl::queue &q = fab.compute(static_cast<size_t>(c));
-            kernels::muse_lane_wait(q, L.flags + lane_flag_off(0, par, i), val, S.error);
+            kernels::muse_lane_wait(q, L.flags + lane_flag_off(0, par, i), val, lane_err(c));
             sycl::event e2 = kernels::muse_lane_pair_requant(q, m, D, L.send1 + static_cast<size_t>(r0) * B, L.recv1[par] + static_cast<size_t>(r0) * B,
                                                              L.send2 + static_cast<size_t>(r0) * B, L.have2[i] ? &L.ev2[i] : nullptr);
-            L.side->memcpy(O.recv2[par] + static_cast<size_t>(r0) * B, L.send2 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e2);
-            L.ev2[i] = L.side->memcpy(O.flags + lane_flag_off(1, par, i), L.tab + static_cast<size_t>(val) * 4, 16);
+            L.ev2[i] = L.side->memcpy(O.recv2[par] + static_cast<size_t>(r0) * B, L.send2 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e2);
+            L.side->memcpy(O.flags + lane_flag_off(1, par, i), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
             L.have2[i] = true;
           }
       }
@@ -1818,7 +1845,7 @@ struct EngineModel::Impl {
             LaneCard &L = lx[static_cast<size_t>(c)];
             sycl::queue &q = fab.compute(static_cast<size_t>(c));
             const LaneTail tl = tail_of(c);
-            kernels::muse_lane_wait(q, L.flags + lane_flag_off(1, par, i), val, S.error);
+            kernels::muse_lane_wait(q, L.flags + lane_flag_off(1, par, i), val, lane_err(c));
             kernels::muse_lane_post_norm_rmsnorm_qat(
                 q, L.send2 + static_cast<size_t>(r0) * B, L.recv2[par] + static_cast<size_t>(r0) * B, S.res + static_cast<size_t>(r0) * D, tl.post,
                 tl.next, D, cfg.post_norm_eps, cfg.rms_eps, m, tl.centered, tl.write_xn ? S.xn + static_cast<size_t>(r0) * D : nullptr,
@@ -2164,11 +2191,10 @@ struct EngineModel::Impl {
           return true; }();
     if (parted && !wave_ok) fail("run: a split call needs the wave prefill path (XEN_MUSE_PF_LANES/WAVE, TP4 QAT, >= 256 rows)");
     if (wave_ok) {
-      const int N = std::max(1, std::min(wave_n, rows / 128));
-      std::vector<int> cut(static_cast<size_t>(N) + 1);
       static const int walign = [] { const char *e = std::getenv("XEN_MUSE_PF_ALIGN"); const int v = e ? std::atoi(e) : 16; return v >= 16 ? v : 16; }();
-      for (int i = 0; i <= N; ++i) cut[static_cast<size_t>(i)] = (i == N) ? rows : static_cast<int>(((static_cast<int64_t>(rows) * i / N) + walign - 1) / walign * walign);
-      for (int i = 1; i <= N; ++i) cut[static_cast<size_t>(i)] = std::min(rows, std::max(cut[static_cast<size_t>(i)], cut[static_cast<size_t>(i) - 1]));
+      const std::vector<int> cut = lane_cuts(rows, std::max(1, std::min(wave_n, rows / 128)), walign);
+      const int N = static_cast<int>(cut.size()) - 1;
+      lanes_ran = true;
       // a split call keeps its first part's flag base (the parts' flag values are the whole call's)
       const uint32_t ubase = pl0 == 0 ? lane_use : part.ubase;
       if (pl0 == 0) {
@@ -2198,8 +2224,8 @@ struct EngineModel::Impl {
         const uint32_t val = use % 4094u + 1u;
         sycl::event e1 = kernels::muse_lane_quant(fab.compute(static_cast<size_t>(c)), S.o_f + static_cast<size_t>(r0) * D, m, D,
                                                   L.send1 + static_cast<size_t>(r0) * B, L.have1[i] ? &L.ev1[i] : nullptr);
-        L.side->memcpy(P.recv1[par] + static_cast<size_t>(r0) * B, L.send1 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e1);
-        L.ev1[i] = L.side->memcpy(P.flags + lane_flag_off(0, par, i), L.tab + static_cast<size_t>(val) * 4, 16);
+        L.ev1[i] = L.side->memcpy(P.recv1[par] + static_cast<size_t>(r0) * B, L.send1 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e1);
+        L.side->memcpy(P.flags + lane_flag_off(0, par, i), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
         L.have1[i] = true;
       };
       auto mid = [&](int c, int i, int r0, int m, uint32_t use) {
@@ -2208,11 +2234,11 @@ struct EngineModel::Impl {
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const int par = static_cast<int>(use & 1u);
         const uint32_t val = use % 4094u + 1u;
-        kernels::muse_lane_wait(q, L.flags + lane_flag_off(0, par, i), val, S.error);
+        kernels::muse_lane_wait(q, L.flags + lane_flag_off(0, par, i), val, lane_err(c));
         sycl::event e2 = kernels::muse_lane_pair_requant(q, m, D, L.send1 + static_cast<size_t>(r0) * B, L.recv1[par] + static_cast<size_t>(r0) * B,
                                                          L.send2 + static_cast<size_t>(r0) * B, L.have2[i] ? &L.ev2[i] : nullptr);
-        L.side->memcpy(O.recv2[par] + static_cast<size_t>(r0) * B, L.send2 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e2);
-        L.ev2[i] = L.side->memcpy(O.flags + lane_flag_off(1, par, i), L.tab + static_cast<size_t>(val) * 4, 16);
+        L.ev2[i] = L.side->memcpy(O.recv2[par] + static_cast<size_t>(r0) * B, L.send2 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e2);
+        L.side->memcpy(O.flags + lane_flag_off(1, par, i), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
         L.have2[i] = true;
       };
       auto tail = [&](int c, int i, int r0, int m, uint32_t use, const LaneTail &tl) {
@@ -2221,7 +2247,7 @@ struct EngineModel::Impl {
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const int par = static_cast<int>(use & 1u);
         const uint32_t val = use % 4094u + 1u;
-        kernels::muse_lane_wait(q, L.flags + lane_flag_off(1, par, i), val, S.error);
+        kernels::muse_lane_wait(q, L.flags + lane_flag_off(1, par, i), val, lane_err(c));
         kernels::muse_lane_post_norm_rmsnorm_qat(
             q, L.send2 + static_cast<size_t>(r0) * B, L.recv2[par] + static_cast<size_t>(r0) * B, S.res + static_cast<size_t>(r0) * D, tl.post, tl.next, D,
             cfg.post_norm_eps, cfg.rms_eps, m, tl.centered, tl.write_xn ? S.xn + static_cast<size_t>(r0) * D : nullptr,
@@ -2838,6 +2864,7 @@ struct EngineModel::Impl {
         qc.memcpy(row_host.data() + static_cast<size_t>(c) * Vl, S.logits_d, static_cast<size_t>(Vl) * sizeof(float));
       }
       for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+      lane_check();
     } else {
       if (qat_head && qat_onednn && L.head4.corr) {
         kernels::onednn_qat_g256_quant_rowsum(fab.compute(static_cast<size_t>(lr)), L.xn + static_cast<size_t>(last_row) * D, 1, D, L.qat_aq, L.qat_sa, L.qat_rs);
@@ -3173,16 +3200,18 @@ bool EngineModel::prefill_advance(int layers) {
   sp.img_spans = m.part.spans.empty() ? nullptr : &m.part.spans;
   try {
     m.run(sp);
+    // A part before the last drains here: its device time lands in its wall time (the engine's cost model times the parts), its send
+    // buffers are free for the next part, and a timed-out lane wait ends the call now (the last part: run() did both).
+    if (l1 < m.cfg.layers) {
+      for (int c = 0; c < m.C; ++c) m.fab.compute(static_cast<size_t>(c)).wait();
+      m.lane_check();
+    }
   } catch (...) {
     m.part.active = false;
     throw;
   }
   m.part.l = l1;
-  if (l1 < m.cfg.layers) {
-    // the part's device time lands in its wall time (the engine's cost model times the parts)
-    for (int c = 0; c < m.C; ++c) m.fab.compute(static_cast<size_t>(c)).wait();
-    return false;
-  }
+  if (l1 < m.cfg.layers) return false;
   m.part.active = false;
   prefill_post(m.part.slot, m.part.n, m.part.p0, nullptr, std::chrono::steady_clock::now());
   return true;

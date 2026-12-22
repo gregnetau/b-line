@@ -575,15 +575,17 @@ sycl::event muse_lane_pair_requant(sycl::queue &q, int rows, int n, const uint8_
   });
 }
 
-sycl::event muse_lane_wait(sycl::queue &q, const uint32_t *flag, uint32_t expect, uint32_t *error) {
+sycl::event muse_lane_wait(sycl::queue &q, uint32_t *flag, uint32_t expect, uint32_t *error) {
+  if (!flag || !error) throw std::invalid_argument("muse_lane_wait: null flag / error word");
   return q.single_task<MuseLaneWaitK>([=]() {
+    if (*error != 0) return;  // an earlier wait of this card timed out: the call fails anyway, do not spin out every later wait too
     sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system, sycl::access::address_space::global_space> a(
-        *const_cast<uint32_t *>(flag));
+        *flag);
     uint64_t spins = 0;
     while (a.load() != expect) {
       if (++spins > (1ull << 26)) {
-        if (error) error[0] = 0x7fff0001u;
-        break;
+        *error = 0x7fff0001u;
+        return;
       }
     }
     sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
