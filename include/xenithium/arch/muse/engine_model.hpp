@@ -21,8 +21,11 @@ namespace xenithium::arch::muse {
 
 class MuseVisionStore;
 
+// XEN_MUSE_STEP_ROWS: rows a verify of five or more sequences may carry in all: 16 (default) or 32.
+int step_rows_env();
+
 struct EngineOptions {
-  int slots = 1;             // concurrent sequences (1..8; >1 requires TP1 or TP2 weight split XEN_MUSE_TP2_ROW=0)
+  int slots = 1;             // concurrent sequences (1..8, 1..16 with XEN_MUSE_STEP_ROWS=32; >1 requires TP1 or TP2 weight split XEN_MUSE_TP2_ROW=0)
   int64_t context = 8192;    // KV rows per slot: the 13 global layers hold context rows, the 39 sliding layers a 2048 ring
   int prefill_chunk = 1024;  // prompt rows per prefill call
   int threads = 16;          // loader threads
@@ -86,6 +89,9 @@ class EngineModel final : public core::StepModel {
   int64_t kv_ahead(int depth) const override;
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override;
+  // XEN_MUSE_STEP_ROWS > 16: the adaptive depth compares depths by spec_cost and skips the times of steps that recorded a graph.
+  bool step_recorded() const override;
+  double spec_cost(int sequences, int rows) const override;
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
   std::vector<int> draft_parents(int slot) const override;
