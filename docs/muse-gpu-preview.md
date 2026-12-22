@@ -76,6 +76,7 @@ export XEN_MUSE_WIRE_I8=1
   --port 8000 --served-model-name muse
 ```
 
+- **More than 4 parallel streams (opt-in):** `XEN_MUSE_STEP_ROWS=32` lets a speculative step of five or more sequences carry 32 rows in all instead of 16 and allows `--slots` up to 16. One to four sequences keep their 16-row steps. KV is reserved per slot, so 16 slots need twice the KV memory of 8 at the same `--context`.
 - **Add Vision:** Append `--vision 1 --vision-model /path/to/muse_vision_q8g128.safetensors` (GPU Card 0, `+1.99 GiB`; ensure `/usr/lib/x86_64-linux-gnu` precedes oneAPI in `LD_LIBRARY_PATH` and `OCL_ICD_VENDORS=/etc/OpenCL/vendors`), OR `--vision-cpu 1 --vision-model ...` (`+0.000 GiB` GPU VRAM).
 - **Add Copy Lookup (for code editing / doc quoting):** Append `--copy-lookup 1` (`0.00 GiB` VRAM; kept `0` on standard benchmarks).
 - **Non-P2P Chipset PCIe Slot Tip (from `#57`):** On motherboards where Card 1 sits on a chipset slot (`XEN_P2P_MODE=host`), two independent `1× B70` servers outperform host-mode `TP2`, and `--drafter-tree-wide 15` beats `23` in host mode.
