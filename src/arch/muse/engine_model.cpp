@@ -33,6 +33,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "engine_kernels.hpp"
@@ -626,11 +627,35 @@ struct EngineModel::Impl {
     }
   }
 
+  // A snapshot's bytes of one card, in pinned host memory: the save after a prompt chunk (and a restore) runs at the link's rate, and on the
+  // four cards at once; from pageable memory it went through the driver's staging copy (~25 ms per chunk).
+  struct PinnedBytes {
+    Fabric *f = nullptr;
+    uint8_t *p = nullptr;
+    size_t n = 0;
+    PinnedBytes() = default;
+    PinnedBytes(const PinnedBytes &) = delete;
+    PinnedBytes &operator=(const PinnedBytes &) = delete;
+    PinnedBytes(PinnedBytes &&o) noexcept : f(o.f), p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)) {}
+    ~PinnedBytes() { clear(); }
+    void clear() {
+      if (p) f->release(p);
+      p = nullptr, n = 0;
+    }
+    void resize(Fabric &fab, size_t bytes) {
+      clear();
+      f = &fab;
+      p = static_cast<uint8_t *>(fab.alloc_host(bytes));
+      n = bytes;
+    }
+    uint8_t *data() const { return p; }
+    size_t size() const { return n; }
+  };
   // Prefix-cache snapshots (host RAM, 0 GPU VRAM): per-card sliding-layer KV rings (+ DFlash-2 context rings).
   struct Snap {
     int64_t pos = 0;
     int slot = -1;
-    std::array<std::vector<uint8_t>, 4> host;
+    std::array<PinnedBytes, 4> host;
   };
   std::vector<Snap> snaps;
   std::array<size_t, 4> snap_card_bytes{};
@@ -2929,9 +2954,9 @@ int EngineModel::snap_save(int slot) {
     try {
       for (int c = 0; c < impl_->C; ++c) {
         if (s.host[static_cast<size_t>(c)].size() != impl_->snap_card_bytes[static_cast<size_t>(c)])
-          s.host[static_cast<size_t>(c)].resize(impl_->snap_card_bytes[static_cast<size_t>(c)]);
+          s.host[static_cast<size_t>(c)].resize(impl_->fab, impl_->snap_card_bytes[static_cast<size_t>(c)]);
       }
-    } catch (const std::bad_alloc &) {
+    } catch (const std::exception &) {  // no pinned memory left
       for (int c = 0; c < impl_->C; ++c) s.host[static_cast<size_t>(c)].clear();
       return -1;
     }
