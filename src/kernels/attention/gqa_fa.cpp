@@ -1293,14 +1293,20 @@ namespace {
 template <QsaKv KV, int G>
 sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb, gqa_bf16 *attn,
                     bool windowed) {
+  // Split-K tail plan across all 32 Xe cores for both full and windowed ring layers (XEN_MUSE_LOC_SPLIT=0 disables windowed split).
+  static const bool loc_split = [] { const char *e = std::getenv("XEN_MUSE_LOC_SPLIT"); return !e || std::string(e) != "0"; }();
+  // A full layer walks the whole context, so a short call takes every work-group slot of the card (one 16-row block: 40 units on 20 Xe
+  // cores, 64 on 32) instead of kFaSplitMax. A windowed layer has at most 34 tiles and gains nothing from more.
+  // XEN_MUSE_ATTN_SPLIT caps it (16: as before).
+  static const int full_split = [] { const char *e = std::getenv("XEN_MUSE_ATTN_SPLIT"); return e ? std::clamp(std::atoi(e), 2, kFaSplitHi) : kFaSplitHi; }();
   if constexpr (KV == QsaKv::i4 && G == 8) {
     // XEN_MUSE_I4_ATTN=1: the int4 codes stay integers (attn_i4); 32-row blocks for prompt calls, 16 for decode steps and segments.
     static const bool i4_on = [] { const char *e = std::getenv("XEN_MUSE_I4_ATTN"); return e && std::string(e) == "1"; }();
     if (i4_on) {
       const int seg = g_fa_dec.seg_m;
-      static const int full_cap = [] { const char *e = std::getenv("XEN_MUSE_ATTN_SPLIT"); return e ? std::clamp(std::atoi(e), 2, kFaSplitHi) : kFaSplitHi; }();
       auto run = [&]<int QB2>() {
-        const FaTail t = fa_tail_plan<(QB2 / 8) * G>(q, (seg > 0 ? m / seg : (m + QB2 - 1) / QB2) * s.hkv(), windowed ? kFaSplitMax : full_cap);
+        const FaTail t = windowed && !loc_split ? FaTail{}
+                                                : fa_tail_plan<(QB2 / 8) * G>(q, (seg > 0 ? m / seg : (m + QB2 - 1) / QB2) * s.hkv(), windowed ? kFaSplitMax : full_split);
         sycl::event e = windowed ? attn_i4<G, QB2, true>(q, s, m, c, pos_word, qb, attn, t) : attn_i4<G, QB2, false>(q, s, m, c, pos_word, qb, attn, t);
         if (t.tail) e = attn_fa_merge<G, QB2, 128>(q, s, m, pos_word, nullptr, 0, attn, t);
         return e;
@@ -1309,15 +1315,9 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
     }
   }
   constexpr int QB = 16;
-  // Split-K tail plan across all 32 Xe cores for both full and windowed ring layers (XEN_MUSE_LOC_SPLIT=0 disables windowed split).
-  static const bool loc_split = [] { const char *e = std::getenv("XEN_MUSE_LOC_SPLIT"); return !e || std::string(e) != "0"; }();
   if (windowed && !loc_split) return attn_fa<KV, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, FaTail{});
   const int seg_m = g_fa_dec.seg_m;
   const int blocks = seg_m > 0 ? (m / seg_m) : ((m + QB - 1) / QB);
-  // A full layer walks the whole context, so a short call takes every work-group slot of the card (one 16-row block: 40 units on 20 Xe
-  // cores, 64 on 32) instead of kFaSplitMax. A windowed layer has at most 34 tiles and gains nothing from more.
-  // XEN_MUSE_ATTN_SPLIT caps it (16: as before).
-  static const int full_split = [] { const char *e = std::getenv("XEN_MUSE_ATTN_SPLIT"); return e ? std::clamp(std::atoi(e), 2, kFaSplitHi) : kFaSplitHi; }();
   const FaTail tp = fa_tail_plan<(QB / 8) * G>(q, blocks * s.hkv(), windowed ? kFaSplitMax : full_split);
   sycl::event e = windowed ? attn_fa<KV, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp)
                            : attn_fa<KV, G, QB, true, 0, 128, false>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp);
