@@ -74,6 +74,8 @@ inline esimd::simd<bf16, 128> cvt_slice(esimd::simd<uint8_t, 512> &raw, int j, f
 }
 
 constexpr auto kPf = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<16>};
+constexpr auto kPfStream = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>};
+constexpr auto kLdStream = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>};
 
 // epi(j, r, v): called once per (output row j, live row r) with the reduced fp32 sum; MODE 1: epi(j, r, v_gate, v_up) with j = the column
 template <class Name, class C, class X, class Epi>
@@ -82,6 +84,7 @@ sycl::event launch(sycl::queue &q, const X *x, const Mat m, int rows, Epi epi) {
   constexpr int kTile = MODE == 1 ? 4 * NCH : 8 * NCH;  // output rows (MODE 1: columns) per work-group
   static_assert(MODE == 0 || NCH % 2 == 0, "pair mode: NCH even");
   const int tiles = m.n / kTile;
+  const bool stream = dpas_stream_enabled(q);
   return q.submit([&](sycl::handler &h) {
     h.parallel_for<Name>(sycl::nd_range<1>(static_cast<size_t>(tiles) * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
       if constexpr (KS > 1) esimd::slm_init<KS * NCH * 128 * sizeof(float)>();
@@ -116,7 +119,11 @@ sycl::event launch(sycl::queue &q, const X *x, const Mat m, int rows, Epi epi) {
 #pragma unroll
           for (int c = 0; c < NCH; ++c)
 #pragma unroll
-            for (int i = 0; i < 8; ++i) esimd::prefetch<uint32_t, 16>(reinterpret_cast<const uint32_t *>(wp[c][i] + (u + PD) * 64), kPf);
+            for (int i = 0; i < 8; ++i) {
+              const auto *pp = reinterpret_cast<const uint32_t *>(wp[c][i] + (u + PD) * 64);
+              if (stream) esimd::prefetch<uint32_t, 16>(pp, kPfStream);
+              else esimd::prefetch<uint32_t, 16>(pp, kPf);
+            }
         }
 #pragma unroll
         for (int r = 0; r < RMAX; ++r) {
@@ -136,7 +143,9 @@ sycl::event launch(sycl::queue &q, const X *x, const Mat m, int rows, Epi epi) {
         for (int c = 0; c < NCH; ++c) {
           esimd::simd<uint8_t, 512> raw;
 #pragma unroll
-          for (int i = 0; i < 8; ++i) raw.template select<64, 1>(i * 64) = esimd::block_load<uint8_t, 64>(wp[c][i] + u * 64, esimd::properties{esimd::alignment<16>});
+          for (int i = 0; i < 8; ++i)
+            raw.template select<64, 1>(i * 64) = stream ? esimd::block_load<uint8_t, 64>(wp[c][i] + u * 64, kLdStream)
+                                                        : esimd::block_load<uint8_t, 64>(wp[c][i] + u * 64, esimd::properties{esimd::alignment<16>});
 #pragma unroll
           for (int b = 0; b < 2; ++b) {
             esimd::simd<float, 128> gs(0.f);

@@ -252,4 +252,78 @@ inline bool owner_sum(esimd::simd<float, N> &acc, const OwnerBoxes &b, int r, in
   return true;
 }
 
+
+// Symmetric INT8-g32 mailbox exchange (PairWire::i8 & MoeWire::i8).
+// Per kI8Group (32) columns: c = rne(p / s) in [-127, 127] with s = bf16(absmax / 127); codes are
+// sent as uint8(c + 127) (never kPairMailEmpty) plus fp32 scales. Both cards sum c*s (own) + c*s (peer)
+// in fp32 (exact 7+8 mantissa bits -> bit-identical on both cards). 72 B per 64 cols vs 256 B fp32 / 128 B bf16.
+inline constexpr int kI8Group = 32;
+template <int COLS>
+inline esimd::simd<float, COLS> exchange_i8(esimd::simd<float, COLS> acc, uint32_t *peer_slot, uint32_t *slot,
+                                            uint32_t empty, uint64_t wait_cycles, uint32_t *error,
+                                            uint32_t spin_backoff = 0) SYCL_ESIMD_FUNCTION {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  constexpr int G = kI8Group, NG = COLS / G, CW = COLS / 4, P = CW < 128 ? CW : 128;
+  esimd::simd<uint32_t, CW> mine;
+  esimd::simd<float, NG> scales;
+  esimd::simd<float, COLS> own;
+#pragma unroll
+  for (int b = 0; b < NG; ++b) {
+    const esimd::simd<float, G> v = acc.template select<G, 1>(b * G);
+    const esimd::simd<float, 8> s8(esimd::hmax<float>(esimd::abs(v)) * (1.f / 127.f));
+    const esimd::simd<bf16, 8> sb = s8;
+    const esimd::simd<float, 8> sf = sb;
+    const float sc = sf[0] > 0.f ? static_cast<float>(sf[0]) : 1.f;
+    esimd::simd<float, G> c = esimd::rnde<float, G>(v * (1.f / sc));
+    c = esimd::min<float, G>(esimd::max<float, G>(c, esimd::simd<float, G>(-127.f)), esimd::simd<float, G>(127.f));
+    own.template select<G, 1>(b * G) = c * sc;
+    esimd::simd<uint8_t, G> cb = esimd::convert<uint8_t>(esimd::convert<int>(c) + 127);
+    mine.template select<G / 4, 1>(b * (G / 4)) = cb.template bit_cast_view<uint32_t>().read();
+    scales[b] = sc;
+  }
+  esimd::simd<uint32_t, NG> sw = scales.template bit_cast_view<uint32_t>().read();
+  esimd::simd<uint32_t, CW> got;
+  esimd::simd<uint32_t, NG> gsw;
+  if constexpr (COLS == 64) {
+    // Pack 16 code words + 2 scale words into ONE 128-byte (32-word) cache-line LSC transaction.
+    esimd::simd<uint32_t, 32> pkt(0u);
+    pkt.template select<16, 1>(0) = mine;
+    pkt.template select<2, 1>(16) = sw;
+    mail_send<32>(peer_slot, pkt, empty, kNanWord);
+    esimd::simd<uint32_t, 32> gpkt = mail_take<32>(slot, empty, wait_cycles, error, kNanWord, spin_backoff);
+    got = gpkt.template select<16, 1>(0);
+    gsw = gpkt.template select<2, 1>(16);
+  } else {
+#pragma unroll
+    for (int p = 0; p < CW / P; ++p)
+      mail_send<P>(peer_slot + p * P, esimd::simd<uint32_t, P>(mine.template select<P, 1>(p * P)), empty, kNanWord);
+    mail_send<NG>(peer_slot + CW, sw, empty, kNanWord);
+#pragma unroll
+    for (int p = 0; p < CW / P; ++p)
+      got.template select<P, 1>(p * P) = mail_take<P>(slot + p * P, empty, wait_cycles, error, kNanWord, spin_backoff);
+    gsw = mail_take<NG>(slot + CW, empty, wait_cycles, error, kNanWord, spin_backoff);
+  }
+  const esimd::simd<float, NG> gs = gsw.template bit_cast_view<float>().read();
+  esimd::simd<float, COLS> out;
+#pragma unroll
+  for (int b = 0; b < NG; ++b) {
+    esimd::simd<uint32_t, G / 4> cw = got.template select<G / 4, 1>(b * (G / 4));
+    const esimd::simd<uint8_t, G> cb = cw.template bit_cast_view<uint8_t>().read();
+    const esimd::simd<float, G> c = esimd::convert<float>(esimd::convert<int>(cb) - 127);
+    const float sc = gs[b];
+    out.template select<G, 1>(b * G) = esimd::simd<float, G>(own.template select<G, 1>(b * G)) + c * sc;
+  }
+  return out;
+}
+
+template <int COLS>
+inline esimd::simd<float, COLS> quad_sum_i8(esimd::simd<float, COLS> acc, const QuadPeers &qp, size_t at,
+                                            size_t hop_words, uint32_t empty, uint64_t wait_cycles, uint32_t *error,
+                                            uint32_t spin_backoff = 0) SYCL_ESIMD_FUNCTION {
+  uint32_t *const h1_own = qp.own_hop1 ? qp.own_hop1 : qp.own;
+  const uint32_t h1_backoff = qp.own_hop1 ? 0u : spin_backoff;
+  const esimd::simd<float, COLS> pair = exchange_i8<COLS>(acc, qp.partner + at, h1_own + at, empty, wait_cycles, error, h1_backoff);
+  return exchange_i8<COLS>(pair, qp.other + at + hop_words, qp.own + at + hop_words, empty, wait_cycles, error, spin_backoff);
+}
+
 }  // namespace xenithium::kernels::mail

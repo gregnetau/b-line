@@ -1913,7 +1913,8 @@ struct Model::Impl {
 };
 
 Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth,
-             arch::nemochonk::KvMode kv, int chunk, int slots, bool copy_lookup, int tp, const DFlashParams &dflash) {
+             arch::nemochonk::KvMode kv, int chunk, int slots, bool copy_lookup, int tp, const DFlashParams &dflash,
+             double vram_reserve_gib, double card0_later_gib) {
   const char *fab_env = std::getenv("XEN_NEMO_TP_FABRIC");
   const bool is_pack = std::filesystem::exists(std::filesystem::path(dir) / "trunk.safetensors");
   const bool use_tp_fabric =
@@ -1931,11 +1932,16 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     cfg.chunk = chunk;
     cfg.slots = slots;
     cfg.copy_lookup = copy_lookup;
+    cfg.vram_reserve_gib = vram_reserve_gib;
+    cfg.card0_later_gib = card0_later_gib;
     cfg.dflash_dir = dflash.dir;
     cfg.dflash_depth = dflash.depth;
     cfg.dflash_dense_bytes = dflash.dense_bytes;
     cfg.dflash_cut = dflash.cut;
+    cfg.dflash_cut_explicit = dflash.cut_explicit;
     cfg.dflash_defer = dflash.defer;
+    cfg.dflash_tree = dflash.tree;
+    cfg.dflash_tree_wide = dflash.tree_wide;
     cfg.dflash_tree_noise = dflash.tree_noise;
     tp_impl = make_tp_model(cfg);
     return;
@@ -1995,6 +2001,16 @@ void Model::set_vision_store(const arch::nemochonk::PixtralVisionStore *store) {
 sycl::queue *Model::card0_queue() {
   if (tp_impl) return tp_impl->card0_queue();
   return impl->queues.empty() ? nullptr : &impl->queues[0];
+}
+bool Model::verifies_trees(std::span<const int> slots, std::span<const int> rows) const {
+  if (tp_impl) return tp_impl->verifies_trees(slots, rows);
+  (void)slots; (void)rows;
+  return false;
+}
+
+std::vector<int> Model::draft_parents(int slot) const {
+  if (tp_impl) return tp_impl->draft_parents(slot);
+  return {};
 }
 std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int sequences) {
   if (tp_impl) return tp_impl->first_drafts(slot, first, depth, sequences);

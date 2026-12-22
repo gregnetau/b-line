@@ -29,12 +29,29 @@ std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int
   // A Linear: `.weight` (bf16 / f16) keeps `intended`; `.qweight` is the GPTQ int4 path the 27B body
   // and MTP already use. The store is keyed as `<module>.weight` so the drafter's lookups stay the same.
   auto add_mat = [&](const std::string &module, S::Split split, S::Store intended, int layer, std::vector<std::string> append_mods = {}) {
+    // Only reject pre-quantized packed weights when standard BF16 (.weight) and GPTQ (.qweight) are absent,
+    // preserving existing behavior for any hybrid checkpoint that still carries BF16 .weight tensors.
+    auto check_prequant_packed = [&](const std::string &m) {
+      if (ck.find(m + ".weight_packed") || ck.find(m + ".weight_scale") || ck.find(m + ".weight_offset")) {
+        throw std::runtime_error(
+            "dflash plan: " + m +
+            " uses pre-quantized packed weights (.weight_packed / fractional_q4), which is not supported for drafters. "
+            "Pass a standard BF16 safetensors drafter (e.g. DBlaze-P8 / DBlaze-P7 or the BF16 assistant) "
+            "with --drafter-int4 1 to quantize on load.");
+      }
+    };
     const bool gptq = ck.find(module + ".qweight") && !ck.find(module + ".weight");
-    if (!gptq && !ck.find(module + ".weight")) throw std::runtime_error("dflash plan: missing " + module + ".weight or .qweight");
+    if (!gptq && !ck.find(module + ".weight")) {
+      check_prequant_packed(module);
+      throw std::runtime_error("dflash plan: missing " + module + ".weight or .qweight");
+    }
     std::vector<std::string> ap;
     for (const auto &m : append_mods) {
       const bool a_q = ck.find(m + ".qweight") && !ck.find(m + ".weight");
-      if (!a_q && !ck.find(m + ".weight")) throw std::runtime_error("dflash plan: missing " + m + ".weight or .qweight");
+      if (!a_q && !ck.find(m + ".weight")) {
+        check_prequant_packed(m);
+        throw std::runtime_error("dflash plan: missing " + m + ".weight or .qweight");
+      }
       if (a_q != gptq) throw std::runtime_error("dflash plan: mixed .weight / .qweight append on " + module);
       ap.push_back(m + (a_q ? ".qweight" : ".weight"));
     }

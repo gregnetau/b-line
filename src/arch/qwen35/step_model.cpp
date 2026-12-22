@@ -99,6 +99,7 @@ void StepModelAdapter::prefill_logits(std::vector<float> &row) {
 
 std::vector<int32_t> StepModelAdapter::first_drafts(int slot, int32_t first, int depth, int sequences) {
   m_.use_slot(slot);
+  if (!m_.has_drafter()) return {};
   // MTP: the prompt's last row reruns on the drafter with the emitted token (its drafter KV) even when no draft is wanted;
   // DFlash: the prefill put the whole prompt in the drafter's context, depth 0 runs nothing; both:
   // the drafter of a step of `sequences`
@@ -110,6 +111,7 @@ std::vector<int32_t> StepModelAdapter::first_drafts(int slot, int32_t first, int
 
 // A tree step attends densely: with page selection, only while every sequence of the step ends under the budget.
 bool StepModelAdapter::verifies_trees(std::span<const int> slots, std::span<const int> rows) const {
+  if (!m_.has_drafter() || !m_.dflash()) return false;
   int64_t pos_bound = 0;
   for (size_t i = 0; i < slots.size(); ++i) pos_bound = std::max<int64_t>(pos_bound, m_.position(slots[i]) + rows[i]);
   return !m_.selects_pages(pos_bound);
@@ -128,6 +130,13 @@ void StepModelAdapter::verify(const std::vector<SpecSeg> &segs) {
 
 std::vector<std::vector<int32_t>> StepModelAdapter::accept(const std::vector<SpecAccept> &a) {
   if (static_cast<int>(a.size()) != vsegs_) throw std::invalid_argument("qwen35 adapter: one accept per verified segment");
+  if (!m_.has_drafter()) {
+    std::vector<int> keep;
+    keep.reserve(static_cast<size_t>(vsegs_));
+    for (const auto &x : a) keep.push_back(x.n);
+    m_.accept_batch(keep);
+    return std::vector<std::vector<int32_t>>(static_cast<size_t>(vsegs_));
+  }
   std::vector<int> keep, depth;
   int32_t nx[kernels::kStepRows32];
   for (int k = 0, r0 = 0; k < vsegs_; r0 += vr_[static_cast<size_t>(k)], ++k) {

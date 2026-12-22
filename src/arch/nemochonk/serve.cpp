@@ -41,12 +41,27 @@ void check(const serve::Options &o) {
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     if (!DFlashConfig::is_dflash(o.drafter_model))
       throw serve::OptionError("NemoChonk --drafter-model " + o.drafter_model + " is not a DFlash-2 / DBlaze-2 checkpoint");
-    const auto dc = DFlashConfig::load(o.drafter_model, 16);
-    if (dc.hidden != 3072 || dc.vocab != 262144)
-      throw serve::OptionError("NemoChonk --drafter-model mismatch: expected hidden=3072 vocab=262144");
+    try {
+      const auto dc = DFlashConfig::load(o.drafter_model, 16);
+      if (dc.hidden != 3072 || dc.vocab != 262144)
+        throw serve::OptionError("NemoChonk --drafter-model mismatch: expected hidden=3072 vocab=262144");
+    } catch (const serve::OptionError &) {
+      throw;
+    } catch (const std::exception &e) {
+      throw serve::OptionError("NemoChonk --drafter-model " + o.drafter_model + ": " + e.what());
+    }
     if (o.lookup)
       throw serve::OptionError("NemoChonk DBlaze-2 drafter requires --lookup 0");
   }
+}
+int64_t vision_pixels(const serve::Options &o) {
+  return o.vision_max_pixels > 0 ? o.vision_max_pixels : int64_t(1540) * 1540;
+}
+// The vision tower's VRAM on card 0: weights, and the scratch of its largest image.
+double vision_gib(const serve::Options &o) {
+  if (o.vision == 0 || o.vision_cpu != 0)
+    return 0.0;
+  return 1.75 + double(PixtralConfig{}.scratch_bytes(vision_pixels(o))) / 1073741824.;
 }
 class Backend final : public serve::Backend {
   ::xenithium::nemochonk::Model model_;
@@ -59,9 +74,12 @@ public:
     if (o.drafter != 0 && !o.drafter_model.empty()) {
       dp.dir = o.drafter_model;
       dp.depth = resolve_dflash_depth(o);
-      dp.dense_bytes = o.q38_drafter_int4 ? 4 : 1;
-      dp.cut = o.drafter_cut;
+      dp.dense_bytes = resolve_dflash_dense_bytes(o);
+      dp.cut = resolve_dflash_cut(o);
+      dp.cut_explicit = o.drafter_cut_explicit;
       dp.defer = o.drafter_defer;
+      dp.tree = resolve_dflash_tree(o);
+      dp.tree_wide = resolve_dflash_tree_wide(o);
       dp.tree_noise = o.drafter_tree_noise;
     }
     return dp;
@@ -70,7 +88,8 @@ public:
       : model_(o.model_dir, int(o.context), snapshots(o), o.graphs,
                resolve_mtp_dir(o, true),
                resolve_mtp_dir(o, true).empty() ? 0 : o.mtp_depth,
-               parse_kv(o.kv), o.prefill_chunk, o.slots, o.copy_lookup != 0, o.tp, make_dflash_params(o)) {
+               parse_kv(o.kv), o.prefill_chunk, o.slots, o.copy_lookup != 0, o.tp, make_dflash_params(o),
+               std::max(0.5, o.reserve_gib), vision_gib(o)) {
     if (!o.kv_spill_dir.empty()) {
       const uint64_t cap = o.kv_spill_gib > 0 ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.) : 0;
       std::string err;
@@ -86,9 +105,9 @@ public:
       auto enc = std::make_unique<PixtralVisionEncoder>(cpu_offload ? nullptr : model_.card0_queue(), pack_dir,
                                                         cpu_offload, o.threads);
       const PixtralStats vst = enc->stats();
-      const int64_t max_pix = o.vision_max_pixels > 0 ? o.vision_max_pixels : int64_t(1540) * 1540;
+      const int64_t max_pix = vision_pixels(o);
       vision_store_ = std::make_unique<PixtralVisionStore>(std::move(enc), model_.vocab(), max_pix, o.vision_images);
-      media_hook_ = std::make_unique<PixtralMediaHook>(*vision_store_);
+      media_hook_ = std::make_unique<PixtralMediaHook>(*vision_store_, o.vision_ffmpeg);
       model_.set_vision_store(vision_store_.get());
       constexpr double G = 1073741824.0;
       std::fprintf(stderr,
@@ -178,9 +197,11 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
             : (is_mixed ? 41.4 : (is_iq ? 28.2 : 49.8));
     const double repl_trunk_gib = (o.tp > 1) ? 0.45 : 0.0;
     const bool has_dflash = (o.drafter != 0 && !o.drafter_model.empty());
-    const double draft_w_gib = has_dflash ? (0.85 / double(o.tp) + 0.25) : (mtp_dir.empty() ? 0.0 : 1.72 / double(o.tp));
+    const double dflash_sharded_gib = (resolve_dflash_dense_bytes(o) == 4) ? 0.48 : 0.85;
+    const double draft_w_gib =
+        has_dflash ? (dflash_sharded_gib / double(o.tp) + 0.25) : (mtp_dir.empty() ? 0.0 : 1.72 / double(o.tp));
     p.weights_gib = base_w_gib / double(o.tp) + repl_trunk_gib + draft_w_gib +
-                    (o.vision != 0 && o.vision_cpu == 0 ? 1.75 : 0.0);
+                    vision_gib(o);
     p.kv_gib = double(o.slots) * double(o.context) * kv_per_tok / gib +
                (mtp_dir.empty() ? 0.0 : double(o.slots) * double(o.context) * double(cache_bytes(kv_mode)) / gib);
     p.state_gib = double(o.slots) * snapshot_gib(false) / double(o.tp);

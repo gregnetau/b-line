@@ -136,13 +136,19 @@ inline void mail_flag(uint32_t *error, uint32_t bit) SYCL_ESIMD_FUNCTION {
 // ---- gather: every rank sends its [rows][slice_words] slice(s) (up to 4 segments in ONE collective; each segment's rows are padded to `pw` words, a multiple
 // of 32, and the segments follow each other in the region) to every rank's region of this parity; every rank takes the four senders' slices and (when dst != null)
 // assembles [rows][ranks * slice_words] per segment. xm = bias for integer payloads (sent as value + xm, taken as word - xm; 0 for floats / bf16).
+inline constexpr int kI8GroupsPerChunk = 3;  // 3 groups of 32 floats = 96 floats per 128-byte (32-word) chunk
+inline constexpr int kI8ElemsPerChunk = kI8GroupsPerChunk * 32;
+inline int64_t wire_i8_words(int64_t elems) { return ((elems + kI8ElemsPerChunk - 1) / kI8ElemsPerChunk) * kChunk; }
+inline size_t bcs_i8_row_bytes(int64_t elems) { return static_cast<size_t>(elems) + static_cast<size_t>(elems / 32) * 2u; }
+
 struct GSeg {
   const uint32_t *src = nullptr;
   uint32_t *dst = nullptr;  // assembled full rows (null: this rank takes but writes nothing)
   int64_t sw = 0, pw = 0, off = 0;  // slice words per row, padded words per row, first word of the segment in a sender's region
   int32_t cpr = 0;                  // chunks per row
   int32_t rows = 0;                 // rows of this segment (segments of one collective may differ)
-  int32_t w16 = 0;                  // c787b: 1 = the source / destination rows are fp32 and travel as bf16 (RNE) pairs: sw is then the WIRE words per row (= fp32 columns / 2)
+  int32_t w16 = 0;                  // 0 = raw 32-bit, 1 = bf16 pairs (sw = elems/2), 2 = WIRE_I8 INT8-g32 (96 floats / 32-word chunk)
+  int32_t orig_elems = 0;           // for w16 == 2: fp32 elements per slice row (multiple of 32)
 };
 struct GSegs {
   int n = 0;
@@ -294,7 +300,29 @@ inline void send_group_n(const GSeg &s, int row, int c0, Ptr4<uint32_t> dst, uin
   for (int j = 0; j < NC; ++j) {  // the source gather stays in 32-lane pieces
     dx::simd<int32_t, kChunk> colj = dx::simd<int32_t, kChunk>(dx::simd<uint32_t, kChunk>(lane.template select<kChunk, 1>(0))) + (c0 + j) * kChunk;
     dx::simd_mask<kChunk> mj = colj < static_cast<int32_t>(s.sw);
-    if (s.w16) {  // c787b: wire word w = (bf16(x[2w]), bf16(x[2w+1])), round to nearest even; an fp32 row has 2 * sw columns
+    if (s.w16 == 2) {  // v1.4.5 Wave-3 WIRE_I8: 3 groups of 32 floats (96 floats) per 32-word chunk (24 u8-code words + 3 fp32 scales + 5 pad)
+      dx::simd<uint32_t, kChunk> chunk_w(0u);
+      const int64_t chunk_id = static_cast<int64_t>(c0 + j);
+      const float *src_row = reinterpret_cast<const float *>(s.src) + static_cast<int64_t>(row) * s.orig_elems;
+      const dx::simd<uint32_t, 32> l32(0, 1);
+#pragma unroll
+      for (int g = 0; g < kI8GroupsPerChunk; ++g) {
+        const int64_t e0 = chunk_id * kI8ElemsPerChunk + g * 32;
+        if (e0 + 32 <= s.orig_elems) {
+          const dx::simd<float, 32> vf = dx::gather<float, 32>(src_row + e0, l32 * 4u);
+          const float mx = dx::hmax<float>(dx::abs(vf));
+          const float sc = mx > 0.f ? mx * (1.f / 127.f) : 0.f;
+          const float inv = mx > 0.f ? (127.f / mx) : 0.f;
+          dx::simd<float, 32> qf = dx::rnde<float, 32>(vf * inv);
+          qf = dx::min<float, 32>(dx::max<float, 32>(qf, dx::simd<float, 32>(-127.f)), dx::simd<float, 32>(127.f));
+          dx::simd<uint8_t, 32> u8 = dx::convert<uint8_t>(dx::convert<int>(qf) + 127);
+          chunk_w.template select<8, 1>(g * 8) = u8.template bit_cast_view<uint32_t>().read();
+          dx::simd<float, 1> sc1(sc);
+          chunk_w[24 + g] = sc1.template bit_cast_view<uint32_t>()[0];
+        }
+      }
+      v.template select<kChunk, 1>(j * kChunk) = chunk_w;
+    } else if (s.w16 == 1) {  // c787b: wire word w = (bf16(x[2w]), bf16(x[2w+1])), round to nearest even; an fp32 row has 2 * sw columns
       dx::simd<uint32_t, kChunk> offa = dx::simd<uint32_t, kChunk>((dx::simd<int64_t, kChunk>(colj) * 2 + static_cast<int64_t>(row) * s.sw * 2) * 4);
       dx::simd<uint32_t, kChunk> lo = dx::gather<uint32_t, kChunk>(s.src, offa, mj), hi = dx::gather<uint32_t, kChunk>(s.src, offa + 4, mj);
       const dx::simd_mask<kChunk> nan_lo = (lo & 0x7FFFFFFFu) > 0x7F800000u, nan_hi = (hi & 0x7FFFFFFFu) > 0x7F800000u;  // a NaN must stay a NaN (the rounding add would wrap 0x7FFFFFFF to 0)
@@ -336,7 +364,24 @@ inline void take_group_n(const GSeg &s, int row, int c0, int sender, const uint3
       dx::simd<int32_t, kChunk> colj = dx::simd<int32_t, kChunk>(dx::simd<uint32_t, kChunk>(lane.template select<kChunk, 1>(0))) + (c0 + j) * kChunk;
       dx::simd_mask<kChunk> mj = colj < static_cast<int32_t>(s.sw);
       dx::simd<uint32_t, kChunk> w = dx::simd<uint32_t, kChunk>(got.template select<kChunk, 1>(j * kChunk));
-      if (s.w16) {  // c787b: widen the bf16 pairs back to two fp32 each (exact)
+      if (s.w16 == 2) {  // v1.4.5 Wave-3 WIRE_I8: unpack 3 groups of 32 int8+scale back to fp32
+        const int64_t chunk_id = static_cast<int64_t>(c0 + j);
+        const int64_t base = static_cast<int64_t>(row) * s.orig_elems * ranks + static_cast<int64_t>(sender) * s.orig_elems;
+        float *dst_row = reinterpret_cast<float *>(s.dst) + base;
+        const dx::simd<uint32_t, 32> l32(0, 1);
+#pragma unroll
+        for (int g = 0; g < kI8GroupsPerChunk; ++g) {
+          const int64_t e0 = chunk_id * kI8ElemsPerChunk + g * 32;
+          if (e0 + 32 <= s.orig_elems) {
+            dx::simd<uint32_t, 8> cw = w.template select<8, 1>(g * 8);
+            const dx::simd<uint8_t, 32> u8 = cw.template bit_cast_view<uint8_t>().read();
+            dx::simd<uint32_t, 1> su(w[24 + g]);
+            const float sc = su.template bit_cast_view<float>()[0];
+            const dx::simd<float, 32> vf = dx::convert<float>(dx::convert<int>(u8) - 127) * sc;
+            dx::scatter<float, 32>(dst_row + e0, l32 * 4u, vf);
+          }
+        }
+      } else if (s.w16 == 1) {  // c787b: widen the bf16 pairs back to two fp32 each (exact)
         const int64_t base = static_cast<int64_t>(row) * s.sw * 2 * ranks + sender * s.sw * 2;
         dx::simd<uint32_t, kChunk> offa = dx::simd<uint32_t, kChunk>((dx::simd<int64_t, kChunk>(colj) * 2 + base) * 4);
         dx::scatter<uint32_t, kChunk>(s.dst, offa, w << 16, mj);
@@ -591,6 +636,173 @@ inline void take_reduce(sycl::queue &q, uint32_t *regions, int64_t stride_words,
     dx::simd_mask<kChunk> m = col < static_cast<int32_t>(n);
     dx::scatter<float, kChunk>(out, dx::simd<uint32_t, kChunk>(lane) * 4 + static_cast<uint32_t>(c * kChunk * 4), r, m);
       }
+  });
+}
+
+
+// ---- v1.4.5 Wave-3: WIRE_I8 all-reduce & Level-Zero BCS prefill ESIMD kernels (all nd_range via esimd_items) ----
+struct SendReduceI8K;
+struct TakeReduceI8K;
+struct BcsQuantI8K;
+struct BcsDeqGatherI8K;
+struct BcsAssembleRawK;
+
+inline void send_reduce_i8(sycl::queue &q, const float *partial, int64_t n, Ptr4<uint32_t> dst, int64_t region_words, uint32_t *error) {
+  const int64_t cpr = (n + kI8ElemsPerChunk - 1) / kI8ElemsPerChunk;
+  if (cpr <= 0) return;
+  q.parallel_for<SendReduceI8K>(esimd_items(static_cast<size_t>(cpr)), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int64_t c = static_cast<int64_t>(it.get_global_id(0));
+    const int64_t at = c * kChunk;
+    if (!partial || !chunk_ok(at, region_words)) {
+      mail_flag(error, kErrBounds);
+      return;
+    }
+    dx::simd<uint32_t, kChunk> chunk_w(0u);
+    const dx::simd<uint32_t, 32> l32(0, 1);
+#pragma unroll
+    for (int g = 0; g < kI8GroupsPerChunk; ++g) {
+      const int64_t e0 = c * kI8ElemsPerChunk + g * 32;
+      if (e0 + 32 <= n) {
+        const dx::simd<float, 32> vf = dx::gather<float, 32>(partial + e0, l32 * 4u);
+        const float mx = dx::hmax<float>(dx::abs(vf));
+        const float sc = mx > 0.f ? mx * (1.f / 127.f) : 0.f;
+        const float inv = mx > 0.f ? (127.f / mx) : 0.f;
+        dx::simd<float, 32> qf = dx::rnde<float, 32>(vf * inv);
+        qf = dx::min<float, 32>(dx::max<float, 32>(qf, dx::simd<float, 32>(-127.f)), dx::simd<float, 32>(127.f));
+        dx::simd<uint8_t, 32> u8 = dx::convert<uint8_t>(dx::convert<int>(qf) + 127);
+        chunk_w.template select<8, 1>(g * 8) = u8.template bit_cast_view<uint32_t>().read();
+        dx::simd<float, 1> sc1(sc);
+        chunk_w[24 + g] = sc1.template bit_cast_view<uint32_t>()[0];
+      }
+    }
+    for (int r = 0; r < 4; ++r)
+      if (dst.p[r]) mail_send32(dst.p[r] + at, chunk_w);
+  });
+}
+
+inline void take_reduce_i8(sycl::queue &q, uint32_t *regions, int64_t stride_words, float *out, int64_t n, int ranks, float zero,
+                           uint64_t wait_cycles, uint32_t *error, size_t max_threads = kTakeThreads) {
+  const int64_t cpr = (n + kI8ElemsPerChunk - 1) / kI8ElemsPerChunk;
+  if (cpr <= 0) return;
+  const size_t items = static_cast<size_t>(cpr);
+  const size_t nthr = std::min<size_t>(items, std::max<size_t>(1, max_threads));
+  q.parallel_for<TakeReduceI8K>(esimd_items(nthr), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const dx::simd<uint32_t, 32> l32(0, 1);
+    for (size_t idx = it.get_global_id(0); idx < items; idx += nthr) {
+      const int64_t c = static_cast<int64_t>(idx);
+      if (ranks != 4 || !out || !chunk_ok(c * kChunk, stride_words)) {
+        mail_flag(error, kErrBounds);
+        continue;
+      }
+      dx::simd<uint32_t, kChunk> w[4];
+      bool all_ok = true;
+      for (int s = 0; s < 4; ++s) {
+        bool tok = true;
+        w[s] = mail_take32(regions + static_cast<int64_t>(s) * stride_words + c * kChunk, wait_cycles, error, tok);
+        all_ok = all_ok && tok;
+      }
+      if (!all_ok) continue;
+#pragma unroll
+      for (int g = 0; g < kI8GroupsPerChunk; ++g) {
+        const int64_t e0 = c * kI8ElemsPerChunk + g * 32;
+        if (e0 + 32 <= n) {
+          dx::simd<float, 32> p[4];
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            dx::simd<uint32_t, 8> cw = w[s].template select<8, 1>(g * 8);
+            const dx::simd<uint8_t, 32> u8 = cw.template bit_cast_view<uint8_t>().read();
+            dx::simd<uint32_t, 1> su(w[s][24 + g]);
+            const float sc = su.template bit_cast_view<float>()[0];
+            p[s] = dx::convert<float>(dx::convert<int>(u8) - 127) * sc;
+          }
+          dx::simd<float, 32> a = (p[0] + p[1]) + zero;
+          dx::simd<float, 32> b = (p[2] + p[3]) + zero;
+          dx::scatter<float, 32>(out + e0, l32 * 4u, a + b);
+        }
+      }
+    }
+  });
+}
+
+inline sycl::event bcs_quant_i8(sycl::queue &q, const float *src, int rows, int64_t slice_elems, uint8_t *blob) {
+  if (slice_elems % 32 != 0) throw std::invalid_argument("ds41 bcs_quant_i8: slice_elems must be a multiple of 32");
+  const int64_t ng = slice_elems / 32;
+  const size_t row_b = bcs_i8_row_bytes(slice_elems);
+  const size_t items = static_cast<size_t>(rows) * static_cast<size_t>(ng);
+  if (items == 0) return sycl::event{};
+  return q.parallel_for<BcsQuantI8K>(esimd_items(items), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t idx = it.get_global_id(0);
+    const int64_t row = static_cast<int64_t>(idx / static_cast<size_t>(ng));
+    const int64_t g = static_cast<int64_t>(idx % static_cast<size_t>(ng));
+    const dx::simd<uint32_t, 32> l32(0, 1);
+    const dx::simd<float, 32> vf = dx::gather<float, 32>(src + row * slice_elems + g * 32, l32 * 4u);
+    const float mx = dx::hmax<float>(dx::abs(vf));
+    const sycl::ext::oneapi::bfloat16 sc_b = static_cast<sycl::ext::oneapi::bfloat16>(mx * (1.f / 127.f));
+    const float sc = static_cast<float>(sc_b);
+    const float inv = sc > 0.f ? (1.f / sc) : 0.f;
+    dx::simd<float, 32> qf = dx::rnde<float, 32>(vf * inv);
+    qf = dx::min<float, 32>(dx::max<float, 32>(qf, dx::simd<float, 32>(-127.f)), dx::simd<float, 32>(127.f));
+    dx::simd<uint8_t, 32> u8 = dx::convert<uint8_t>(dx::convert<int>(qf) + 127);
+    uint8_t *rb = blob + static_cast<size_t>(row) * row_b;
+    dx::block_store<uint8_t, 32>(rb + static_cast<size_t>(g) * 32u, u8);
+    reinterpret_cast<sycl::ext::oneapi::bfloat16 *>(rb + static_cast<size_t>(slice_elems))[g] = sc_b;
+  });
+}
+
+inline sycl::event bcs_deq_gather_i8(sycl::queue &q, Ptr4<const uint8_t> blobs, int my_rank, int rows, int64_t slice_elems, float *dst) {
+  if (slice_elems % 32 != 0) throw std::invalid_argument("ds41 bcs_deq_gather_i8: slice_elems must be a multiple of 32");
+  const int64_t ng = slice_elems / 32;
+  const size_t row_b = bcs_i8_row_bytes(slice_elems);
+  const size_t items = static_cast<size_t>(rows) * 4u * static_cast<size_t>(ng);
+  if (items == 0) return sycl::event{};
+  constexpr auto kPeerUc = dx::properties{dx::cache_hint_L1<dx::cache_hint::uncached>, dx::cache_hint_L2<dx::cache_hint::uncached>};
+  return q.parallel_for<BcsDeqGatherI8K>(esimd_items(items), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t idx = it.get_global_id(0);
+    const size_t per_row = 4u * static_cast<size_t>(ng);
+    const int64_t row = static_cast<int64_t>(idx / per_row);
+    const size_t rem = idx % per_row;
+    const int s = static_cast<int>(rem / static_cast<size_t>(ng));
+    const int64_t g = static_cast<int64_t>(rem % static_cast<size_t>(ng));
+    const uint8_t *rb = blobs.p[s] + static_cast<size_t>(row) * row_b;
+    dx::simd<uint8_t, 32> u8;
+    float sc = 0.f;
+    if (s == my_rank) {
+      u8 = dx::block_load<uint8_t, 32>(rb + static_cast<size_t>(g) * 32u);
+      sc = static_cast<float>(reinterpret_cast<const sycl::ext::oneapi::bfloat16 *>(rb + static_cast<size_t>(slice_elems))[g]);
+    } else {
+      u8 = dx::block_load<uint8_t, 32>(rb + static_cast<size_t>(g) * 32u, kPeerUc);
+      dx::simd<uint16_t, 1> sb = dx::gather<uint16_t, 1>(reinterpret_cast<const uint16_t *>(rb + static_cast<size_t>(slice_elems)),
+                                                               dx::simd<uint32_t, 1>(static_cast<uint32_t>(g * 2)), kPeerUc);
+      const sycl::ext::oneapi::bfloat16 sc_bf = sb.template bit_cast_view<sycl::ext::oneapi::bfloat16>().read()[0];
+      sc = static_cast<float>(sc_bf);
+    }
+    const dx::simd<float, 32> vf = dx::convert<float>(dx::convert<int>(u8) - 127) * sc;
+    const dx::simd<uint32_t, 32> l32(0, 1);
+    dx::scatter<float, 32>(dst + row * 4 * slice_elems + static_cast<int64_t>(s) * slice_elems + g * 32, l32 * 4u, vf);
+  });
+}
+
+inline sycl::event bcs_assemble_raw(sycl::queue &q, Ptr4<const uint32_t> blobs, int my_rank, int rows, int64_t sw, uint32_t *dst) {
+  const int64_t cpr = (sw + kChunk - 1) / kChunk;
+  const size_t items = static_cast<size_t>(rows) * 4u * static_cast<size_t>(cpr);
+  if (items == 0) return sycl::event{};
+  constexpr auto kPeerUc = dx::properties{dx::cache_hint_L1<dx::cache_hint::uncached>, dx::cache_hint_L2<dx::cache_hint::uncached>};
+  return q.parallel_for<BcsAssembleRawK>(esimd_items(items), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t idx = it.get_global_id(0);
+    const size_t per_row = 4u * static_cast<size_t>(cpr);
+    const int64_t row = static_cast<int64_t>(idx / per_row);
+    const size_t rem = idx % per_row;
+    const int s = static_cast<int>(rem / static_cast<size_t>(cpr));
+    const int64_t c = static_cast<int64_t>(rem % static_cast<size_t>(cpr));
+    const dx::simd<uint32_t, kChunk> lane(0, 1);
+    const dx::simd<int32_t, kChunk> col = dx::simd<int32_t, kChunk>(lane) + static_cast<int32_t>(c * kChunk);
+    const dx::simd_mask<kChunk> m = col < static_cast<int32_t>(sw);
+    const dx::simd<uint32_t, kChunk> soff = dx::simd<uint32_t, kChunk>((dx::simd<int64_t, kChunk>(col) + row * sw) * 4);
+    dx::simd<uint32_t, kChunk> v;
+    if (s == my_rank) v = dx::gather<uint32_t, kChunk>(blobs.p[s], soff, m);
+    else v = dx::gather<uint32_t, kChunk>(blobs.p[s], soff, m, kPeerUc);
+    const dx::simd<uint32_t, kChunk> doff = dx::simd<uint32_t, kChunk>((dx::simd<int64_t, kChunk>(col) + row * sw * 4 + static_cast<int64_t>(s) * sw) * 4);
+    dx::scatter<uint32_t, kChunk>(dst, doff, v, m);
   });
 }
 

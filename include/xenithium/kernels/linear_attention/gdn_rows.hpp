@@ -47,6 +47,8 @@ using GdnTrace = StageTrace<static_cast<int>(GdnStage::kCount)>;
 
 struct GdnRowsScratch {
   float *yq = nullptr;  // [rows_max][qkvz.n]
+  gdn_bf16 *yq16 = nullptr;  // set: the int8 qkvz projection stored as bf16 here instead of yq (its readers round it to
+                             // bf16 first, so the same bits at half the bytes); may alias yq's memory. Not the int4 qkvz.
   float *ab = nullptr;  // [rows_max][ab_n]
   float *cv = nullptr;  // [rows_max + 4][conv_ch] conv outputs (bf16 values); only the v columns are written
   float *qn = nullptr;  // [rows_max + 4][key_w]
@@ -58,7 +60,7 @@ struct GdnRowsScratch {
   float *partial = nullptr;  // [rows_max][hidden]
   GdnScanScratch scan;  // gdn_scan_sizes(shape, rows_max)
   PfA8 a8;  // set = the qkvz and out GEMMs run W8A8 (pf_dense.hpp)
-  bool qkvz_ready = false;  // yq already holds x's qkvz projection (the caller ran it in row parts)
+  bool qkvz_ready = false;  // yq (yq16 when set) already holds x's qkvz projection (the caller ran it in row parts)
   bool out_later = false;  // gdn_rows stops with the gated rows in y; the caller runs gdn_rows_out
   // The projections' input prepared by the rows' owners (four cards' rows by owner): x8 = x quantised per row for the
   // W8A8 qkvz (PfA8::ready, row: q / s at this call's rows; pf_a8_quantize), ab_in = the a | b dots of this card's heads
@@ -107,8 +109,9 @@ struct GdnRowsState {
 };
 GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const gdn_bf16 *x, const GdnWeights &w, const GdnRowsState &st, const GdnRowsScratch &sc,
                    const PairRowsWire *wire, int wire_parity, gdn_bf16 *out);
-// gdn_rows' first stage alone (PF_FUSED): the qkvz projection of m rows into sc.yq. A fused group runs it once over
-// its members' rows, then gdn_rows per member with sc.qkvz_ready (yq offset to the member's rows) and sc.out_later.
+// gdn_rows' first stage alone (PF_FUSED): the qkvz projection of m rows into sc.yq (sc.yq16 when set). A fused group runs it
+// once over its members' rows, then gdn_rows per member with sc.qkvz_ready (yq / yq16 offset to the member's rows) and
+// sc.out_later.
 sycl::event gdn_rows_qkvz(sycl::queue &q, const GdnShape &s, int m, const gdn_bf16 *x, const GdnWeights &w, const GdnRowsScratch &sc);
 // gdn_rows' last stage alone: the out projection of sc.y's m rows into sc.partial and the
 // two-card sum (or, wire->split, the partial left for the caller). One prefill call that carries the rows of several

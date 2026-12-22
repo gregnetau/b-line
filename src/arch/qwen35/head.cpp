@@ -1,5 +1,6 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/qwen35/head.hpp"
+#include "xenithium/arch/common/dense_hint.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -37,7 +38,9 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
       embed_.push_back(reinterpret_cast<const bf16 *>(get(P + "embed_tokens.weight").ptr));
     }
     norm_.push_back(reinterpret_cast<const bf16 *>(get(P + "norm.weight").ptr));
-    lm_.push_back(lm_mat(get("lm_head.weight")));
+    kernels::w4_set_device_integrated(fab.compute(static_cast<size_t>(c)).get_device(), arch::card_integrated(fab.ze_device(static_cast<size_t>(c))));
+    lm_.push_back(lm_mat(get("lm_head.weight")));  // lm_head kept L2-cached (non-streamed)
+    if (lm_.back().is_w4()) kernels::w4_set_cached(lm_.back().w4.w);
     if (lm_.back().n != vpc_ || lm_.back().k != hidden_) throw std::runtime_error("qwen35 head: unexpected lm_head slice shape");
     if (int8_copy) {  // the int8 rows beside the int4 head (the two-stage head's rescore)
       if (!lm_.back().is_w4()) throw std::runtime_error("qwen35 head: an int8 copy beside an int8 head");
@@ -86,6 +89,8 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
 
 Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  for (const auto &lm : lm_)
+    if (lm.is_w4()) kernels::w4_clear_cached(lm.w4.w);
   for (Card &k : cards_)
     for (void *p : {(void *)k.res, (void *)k.xn, (void *)k.logits, (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step,
                     (void *)k.wire.error, k.sel_scratch, (void *)k.tiles})

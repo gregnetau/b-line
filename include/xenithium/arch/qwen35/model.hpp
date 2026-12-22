@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/core/batch_engine.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/attn.hpp"
 #include "xenithium/arch/qwen35/dflash.hpp"
@@ -53,6 +54,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/kv_pages.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
@@ -64,6 +66,8 @@ class VisionStore;
 namespace xenithium::arch::flint {
 class MoeSet;
 }
+
+namespace xenithium::arch { struct TpGpuSampler; }
 
 namespace xenithium::arch::qwen35 {
 
@@ -240,6 +244,9 @@ struct ModelOptions {
   // spread more, sharp ones fewer, at the same mean. Nothing to calibrate, any checkpoint. 0 = off: N pages for
   // every head. The selected prefill (prefill_select) keeps N for every head.
   int select_self = 0;
+  // v1.4.5 Wave-3: lossless context copy lookup (--copy-lookup 1) and Level-Zero BCS 3-stage prefill AllReduce (TP2).
+  bool copy_lookup = false;
+  bool prefill_bcs = false;
 };
 
 // Run-time switches of the decode step (set_step_options).
@@ -445,6 +452,23 @@ class Model {
   // the slot's live state (its last sequence where it stopped) can take a prefill call: not DFlash (its rings miss the last
   // verify's rows), no prefill call pending on it, the last step accepted (at most 4 pending GDN rows)
   bool live_ok(int slot);
+  bool copy_lookup() const { return opt_.copy_lookup; }
+  int lookup_seg_rows_max() const { return opt_.copy_lookup ? rows_max_ : 0; }
+  bool prefill_bcs() const { return bulk_bcs_on_; }
+  // ---- Tier-2 KV spillover (--kv-spill-dir / --kv-spill-gib; PR #82, src/arch/qwen35/kv_spill.cpp) ----
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err = nullptr);
+  bool spill_on() const { return spill_.is_open(); }
+  const std::string &spill_dir() const { return spill_.dir(); }
+  uint64_t spill_model_tag() const;
+  void spill_clear();
+  uint64_t spill_snapshot(int id);
+  bool spill_load_snapshot(uint64_t key, int slot);
+  uint64_t spill_kv(int slot, int64_t tokens, uint64_t snap_key = 0);
+  bool spill_load_kv(uint64_t key, int slot, int64_t tokens);
+  void spill_drop(uint64_t kv_key, uint64_t snap_key);
+  bool spill_has(uint64_t key) const;
+  uint64_t spill_disk_bytes() const { return spill_.stats().bytes; }
+  uint64_t spill_evictions() const { return spill_.stats().evictions; }
   void kv_trim(int slot, int64_t tokens);   // keep the pages of positions [0, tokens)
   int64_t kv_held_tokens(int slot) const { return static_cast<int64_t>(kvp_.held_pages(slot)) * k_page_tokens; }
   int kv_shared_pages(int slot) const { return kvp_.shared_pages(slot); }  // (checks)
@@ -534,6 +558,9 @@ class Model {
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = cards x T x 16 returned; vals rounded as logits().
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  bool device_sample() const { return gpu_sampler_ != nullptr; }
+  bool sample_gpu(int rows, const core::StepModel::GpuSampleReq *reqs, int32_t *out);
+  bool prefill_sample_gpu(int row_idx, const core::StepModel::GpuSampleReq &req, int32_t &out);
   // The residual after the step on card c (bf16 bits [rows][hidden]): both cards must agree.
   std::vector<uint16_t> residual(int card, int rows);
   std::vector<uint16_t> final_hidden(int card, int rows);
@@ -813,6 +840,7 @@ class Model {
   uint64_t qsa_sparse_slots_=0;     // slots whose segment is sparse this step (route log)
   std::unique_ptr<Head> head_;
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
+  std::unique_ptr<arch::TpGpuSampler> gpu_sampler_;  // on-device GPU sampler (device_sample / sample_gpu)
   std::unique_ptr<Mlp> mlp_;
   std::unique_ptr<flint::MoeSet> moe_;  // arch flint: the MoE layers (Config::moe)
   int ring_rows_ = 0;                   // arch flint: the rows a sliding layer's KV ring holds beyond its window
@@ -939,6 +967,22 @@ class Model {
   static constexpr int kRingSnapPages = 10;  // >= (window 513 - 1) / 64 + 2
   size_t ring_snap_bytes(int c) const;
   sycl::event ring_snap_copy(int c, sycl::queue &q, int slot, int64_t pos, char *buf, bool save, sycl::event dep);
+  // v1.4.5 Wave-3: Level-Zero BCS 3-stage pipelined INT8-g32 prefill AllReduce (TP2).
+  bool bulk_bcs_on_ = false;
+  int bcs_pf_lanes_ = 4;
+  uint32_t bcs_pf_use_ = 0;
+  void pf_bcs_allreduce_tp2(const float *part0, const float *part1, bf16 *out0, bf16 *out1, int m, bool owner);
+  // v1.4.5 Wave-3: PR #82 Tier-2 KV spill state (src/arch/qwen35/kv_spill.cpp).
+  std::string model_dir_;
+  model::KvSpill spill_;
+  mutable model::KvSpillWriter spill_writer_;
+  void *spill_bounce_ = nullptr;
+  size_t spill_bounce_bytes_ = 0;
+  size_t spill_chunk_bytes_ = 0;
+  std::vector<void *> spill_stage_;
+  bool spill_batch_ = true;
+  void spill_close();
+  void spill_wait(uint64_t key) const;
 };
 
 }  // namespace xenithium::arch::qwen35

@@ -222,7 +222,7 @@ bool render_template_qwen4(const std::vector<Message> &msgs0, const std::vector<
         msgs.push_back(&m);
         continue;
       }
-      // a tool result with media parts keeps the input order (the template's rule; normalised results are text)
+      // a tool result with media parts keeps the input order
       for (uint8_t im : m.image) unresolved |= im != 0;
       int pos = -1;
       if (m.tool_call_id) {

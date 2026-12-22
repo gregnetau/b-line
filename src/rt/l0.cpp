@@ -13,6 +13,7 @@
 #include <utility>
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -528,9 +529,70 @@ VramState wsl_vram_state(const DeviceInfo &card) {
   }
   return out;
 }
+
+// The kernel's MemAvailable (/proc/meminfo), bytes; 0 = not readable.
+uint64_t mem_available_bytes() {
+  std::FILE *f = std::fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  unsigned long long kib = 0;
+  bool found = false;
+  while (std::fgets(line, sizeof line, f))
+    if (std::sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
+      found = true;
+      break;
+    }
+  std::fclose(f);
+  return found ? static_cast<uint64_t>(kib) * 1024 : 0;
+}
+
+// XEN_IGPU_MARGIN_GIB: what an integrated GPU's budgets leave to the OS and the rest of the process (default 4.0).
+double igpu_margin_gib() {
+  const char *v = std::getenv("XEN_IGPU_MARGIN_GIB");
+  if (!v || !*v) return 4.0;
+  char *end = nullptr;
+  const double g = std::strtod(v, &end);
+  // as XEN_WSL_VRAM_MARGIN_GIB (util/wsl.hpp): not a finite number of GiB in [0, 1024] = the default
+  if (end == v || *end || !std::isfinite(g) || g < 0.0 || g > 1024.0) return 4.0;
+  return g;
+}
+
+// Integrated GPU (Panther Lake Arc B390, ...): no device-local memory, so sysman lists none (its modules are system
+// memory) and every budget that reads device memory had nothing. The GPU allocates from system RAM, which
+// MemAvailable already counts down as the process allocates; the estimate is that, at most Level Zero's total, less a
+// margin (XEN_IGPU_MARGIN_GIB). Discrete cards never come here (ZE_DEVICE_PROPERTY_FLAG_INTEGRATED).
+VramState igpu_vram_state(const DeviceInfo &card) {
+  VramState out;
+  const uint64_t avail = mem_available_bytes();
+  if (card.vram_bytes == 0 || avail == 0) return out;
+  const double margin = igpu_margin_gib();
+  const uint64_t m = static_cast<uint64_t>(margin * 1073741824.0);
+  const uint64_t used = device_bytes_in_use(card.handle);
+  const uint64_t room = std::min(avail, card.vram_bytes > used ? card.vram_bytes - used : 0);
+  out.ok = out.estimated = true;
+  out.size = card.vram_bytes;
+  out.free = room > m ? room - m : 0;
+  if (const uint64_t cut = rt::vram_cut(card, out.size); cut) {  // XEN_EMU_CARD / XEN_VRAM_CAP_GIB, as for sysman's figures
+    out.size = out.size > cut ? out.size - cut : 0;
+    out.free = out.free > cut ? out.free - cut : 0;
+  }
+  static std::mutex mu;
+  static std::set<const void *> said;
+  std::lock_guard<std::mutex> lk(mu);
+  if (said.insert(card.handle).second) {
+    constexpr double G = 1073741824.0;
+    std::fprintf(stderr,
+                 "l0: integrated GPU %s: shared system memory; budgets from MemAvailable %.2f GiB (Level Zero total %.2f GiB, "
+                 "this process holds %.2f GiB) less a %.2f GiB margin (XEN_IGPU_MARGIN_GIB): %.2f GiB free now\n",
+                 card.name.c_str(), static_cast<double>(avail) / G, static_cast<double>(card.vram_bytes) / G, static_cast<double>(used) / G,
+                 margin, static_cast<double>(out.free) / G);
+  }
+  return out;
+}
 }  // namespace
 
 VramState vram_state(const DeviceInfo &card) {
+  if (card.integrated && !util::wsl_mode()) return igpu_vram_state(card);
   VramState out;
   static std::once_flag once;
   static bool sysman = false;

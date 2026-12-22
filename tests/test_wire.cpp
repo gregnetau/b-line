@@ -839,6 +839,10 @@ static void test_pair_sum_norm(xenithium::Fabric &f) {
 
 int main() {
   const auto loader = xenithium::l0::Loader::open();
+  if (loader.devices().size() < 2) {  // the pair sums need two cards (an iGPU box has one): ctest's SKIP_RETURN_CODE
+    std::printf("[SKIP] wire: %zu GPU(s) visible, the two-card sums need 2\n", loader.devices().size());
+    return 77;
+  }
   xenithium::Fabric f(loader, {0, 1}, false);
   constexpr int kRowsMax = 160, kNMax = 5120, kCalls = 3;
   float *part[2];

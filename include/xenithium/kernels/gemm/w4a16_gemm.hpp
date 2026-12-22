@@ -104,6 +104,12 @@ const uint16_t *w4_affine(const uint8_t *w_packed);  // nullptr: not affine
 inline constexpr int kW4RotBlock = 128;
 void w4_set_rotated(const uint8_t *w_packed);
 void w4_clear_rotated(const uint8_t *w_packed);
+// L2 streaming policy for decode W4 GEMMs: keep lm_head cached in L2, and disable past-L2 streaming on integrated GPUs.
+void w4_set_cached(const uint8_t *w_packed);
+void w4_clear_cached(const uint8_t *w_packed);
+bool w4_is_cached(const uint8_t *w_packed);
+void w4_set_device_integrated(const sycl::device &d, bool integrated);
+bool w4_device_integrated(const sycl::device &d);
 bool w4_rotated(const uint8_t *w_packed);
 // The device's scratch for rotated inputs, [max_rows][max_k] bf16 (grows only; reserve before any graph records a call:
 // the pointer is baked into recorded launches). w4_rot_scratch throws std::logic_error without a reserve that holds

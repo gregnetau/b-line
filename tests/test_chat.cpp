@@ -7,6 +7,9 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
+#include <filesystem>
+#include <unistd.h>
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -447,6 +450,56 @@ int main(int argc, char **argv) {
         parser_case(*nat, c);
         ++q4_parser;
       }
+      {  // Tool results arrive in reverse call order. Media keeps the run in input order.
+        json::Value msgs;
+        json::parse(R"([
+          {"role":"user","content":"Look"},
+          {"role":"assistant","content":null,"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"read","arguments":"{}"}},
+            {"id":"b","type":"function","function":{"name":"capture","arguments":"{}"}}]},
+          {"role":"tool","tool_call_id":"b","content":[{"type":"text","text":"before"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"after"}]},
+          {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}
+        ])", msgs);
+        json::Value media;
+        json::parse(R"([
+          {"role":"user","content":"Look"},
+          {"role":"assistant","content":null,"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"clip","arguments":"{}"}},
+            {"id":"b","type":"function","function":{"name":"preview","arguments":"{}"}}]},
+          {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"start"},
+            {"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}},{"type":"text","text":"end"}]},
+          {"role":"tool","tool_call_id":"b","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+            {"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}]}
+        ])", media);
+        const std::string image = "<|vision_start|><|image_pad|><|vision_end|>";
+        const std::string video = "<|vision_start|><|video_pad|><|vision_end|>";
+        for (const text::ChatFormat *f : {nat.get(), jin.get()}) {
+          text::ChatOptions opt;
+          std::vector<text::TextSpan> spans;
+          opt.images = true;
+          opt.spans = &spans;
+          std::string out, err;
+          const std::string renderer = f == nat.get() ? " (built-in)" : " (Jinja)";
+          auto special_count = [&](const std::string &token) {
+            int count = 0;
+            for (const auto &span : spans)
+              if (span.special && span.begin <= out.size() && token.size() <= out.size() - span.begin &&
+                  out.compare(span.begin, token.size(), token) == 0) ++count;
+            return count;
+          };
+          const std::string turns = "<|im_start|>tool\nbefore" + image + "after\n<|im_end|>\n<|im_start|>tool\none\ntwo\n<|im_end|>\n";
+          check(f->render(msgs, nullptr, opt, out, err) && special_count(image) == 1 && out.find(turns) != std::string::npos,
+                "qwen4: tool image stays a placeholder between text parts, text-only result joins with newlines" + renderer);
+          const bool ok = f->render(media, nullptr, opt, out, err);
+          check(ok && out.find("<|im_start|>tool\nstart" + video + "end\n<|im_end|>\n") != std::string::npos,
+                "qwen4: tool video stays a placeholder between text parts" + renderer);
+          check(ok && out.find("<|im_start|>tool\n" + image + video + "\n<|im_end|>\n") != std::string::npos,
+                "qwen4: media-only tool result keeps image and video adjacent and in order" + renderer);
+          check(ok && special_count(image) == 1 && special_count(video) == 2,
+                "qwen4: tool image and both videos have special spans" + renderer);
+        }
+      }
       json::Value store;
       const json::Value none = json::Value::string("none"), med = json::Value::string("Medium"), bogus = json::Value::string("bogus"), n = json::Value::integer(1);
       // the JSON false / 0 as well (the server's thinking switch reads them as off): off, not a 400
@@ -539,6 +592,191 @@ int main(int argc, char **argv) {
         render_case(*jf, cc);
         ++jinja_cases;
       }
+    }
+  }
+
+  // Issue #59: NemoChonk multimodal tool results (text+image, media-only, video rejection, images-off rejection,
+  // and preserving input order when any parallel tool result carries media while still reordering text-only batches).
+  {
+    auto nf = text::open_chat_format("nemochonk", "", "builtin", nullptr);
+    check(nf != nullptr, "nemochonk: builtin chat format opens");
+    if (nf) {
+      auto special_count = [](const std::string &out, const std::vector<text::TextSpan> &spans, const std::string &tok) {
+        int count = 0;
+        for (size_t s = 0; s < spans.size(); ++s) {
+          if (!spans[s].special) continue;
+          const size_t beg = spans[s].begin;
+          const size_t end = s + 1 < spans.size() ? spans[s + 1].begin : out.size();
+          size_t pos = beg;
+          while (pos + tok.size() <= end) {
+            const size_t hit = out.find(tok, pos);
+            if (hit == std::string::npos || hit + tok.size() > end) break;
+            ++count;
+            pos = hit + tok.size();
+          }
+        }
+        return count;
+      };
+      // 1) Parallel tool results with image in second call arriving first: keeps input order so [IMG] matches server.cpp image_urls order.
+      json::Value mixed;
+      json::parse(R"([
+        {"role":"user","content":"Inspect both"},
+        {"role":"assistant","content":null,"tool_calls":[
+          {"id":"a","type":"function","function":{"name":"read","arguments":"{}"}},
+          {"id":"b","type":"function","function":{"name":"capture","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"b","content":[
+          {"type":"text","text":"before"},
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+          {"type":"text","text":"after"}]},
+        {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}
+      ])", mixed);
+      {
+        text::ChatOptions opt;
+        std::vector<text::TextSpan> spans;
+        opt.images = true;
+        opt.spans = &spans;
+        std::string out, err;
+        const bool ok = nf->render(mixed, nullptr, opt, out, err);
+        const std::string want = "[TOOL_RESULTS]before[IMG]after[/TOOL_RESULTS][TOOL_RESULTS]onetwo[/TOOL_RESULTS]";
+        check(ok && out.find(want) != std::string::npos && special_count(out, spans, "[IMG]") == 1,
+              "nemochonk: parallel tool result with image preserves input order and emits special [IMG] span");
+        // Verify images=false rejects image_url in tool result.
+        text::ChatOptions opt_off;
+        opt_off.images = false;
+        std::string out_off, err_off;
+        check(!nf->render(mixed, nullptr, opt_off, out_off, err_off),
+              "nemochonk: tool image_url rejected when opt.images is false");
+      }
+      // 2) Text-only parallel tool results arriving out of order still reorder by call ID.
+      json::Value text_only;
+      json::parse(R"([
+        {"role":"user","content":"Run both"},
+        {"role":"assistant","content":null,"tool_calls":[
+          {"id":"a","type":"function","function":{"name":"first","arguments":"{}"}},
+          {"id":"b","type":"function","function":{"name":"second","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"b","content":"second_out"},
+        {"role":"tool","tool_call_id":"a","content":"first_out"}
+      ])", text_only);
+      {
+        text::ChatOptions opt;
+        opt.images = true;
+        std::string out, err;
+        const bool ok = nf->render(text_only, nullptr, opt, out, err);
+        const std::string want = "[TOOL_RESULTS]first_out[/TOOL_RESULTS][TOOL_RESULTS]second_out[/TOOL_RESULTS]";
+        check(ok && out.find(want) != std::string::npos,
+              "nemochonk: text-only parallel tool results still reorder by call ID");
+      }
+      // 3) Media-only tool result (two images, no text) emits adjacent [IMG][IMG] special spans.
+      json::Value media_only;
+      json::parse(R"([
+        {"role":"user","content":"Snap"},
+        {"role":"assistant","content":null,"tool_calls":[
+          {"id":"a","type":"function","function":{"name":"snap","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"a","content":[
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,BBBB"}}]}
+      ])", media_only);
+      {
+        text::ChatOptions opt;
+        std::vector<text::TextSpan> spans;
+        opt.images = true;
+        opt.spans = &spans;
+        std::string out, err;
+        const bool ok = nf->render(media_only, nullptr, opt, out, err);
+        check(ok && out.find("[TOOL_RESULTS][IMG][IMG][/TOOL_RESULTS]") != std::string::npos &&
+                  special_count(out, spans, "[IMG]") == 2,
+              "nemochonk: media-only tool result emits adjacent [IMG] special spans");
+      }
+      // 4) Video inside tool result is rejected cleanly (matching role=user).
+      json::Value video_tool;
+      json::parse(R"([
+        {"role":"user","content":"Clip"},
+        {"role":"assistant","content":null,"tool_calls":[
+          {"id":"a","type":"function","function":{"name":"clip","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"a","content":[
+          {"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}]}
+      ])", video_tool);
+      {
+        text::ChatOptions opt;
+        opt.images = true;
+        std::string out, err;
+        const bool ok = nf->render(video_tool, nullptr, opt, out, err);
+        check(!ok && err.find("NemoChonk does not support video input.") != std::string::npos,
+              "nemochonk: video_url inside tool result rejected cleanly");
+      }
+    }
+  }
+
+  // Issue #77: Muse-Glimmer Jinja multimodal tool results (user image, tool text+image, tool media-only, images-off rejection).
+  {
+    namespace fs = std::filesystem;
+    const auto uniq = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path tmp_dir = fs::temp_directory_path() / ("xenithium_test_chat_muse_issue77_" + std::to_string(static_cast<long long>(::getpid())) + "_" + std::to_string(static_cast<long long>(uniq)));
+    std::error_code ec;
+    struct TmpCleanup { fs::path p; ~TmpCleanup() { std::error_code e; fs::remove_all(p, e); } } tmp_cleanup{tmp_dir};
+    fs::create_directories(tmp_dir, ec);
+    check(!ec, "muse: temp dir created");
+    {
+      std::ofstream jf(tmp_dir / "chat_template.jinja", std::ios::binary);
+      jf << R"JINJA({%- macro render_content(content) -%}
+{%- if content is string -%}{{- content -}}
+{%- elif content is not none -%}
+{%- for part in content -%}
+{%- set part_type = part.get('type', '') -%}
+{%- if part_type in ['image', 'input_image', 'image_url'] -%}{{- '<|patch|>' -}}
+{%- elif part_type in ['video', 'input_video', 'video_url'] -%}{{- '<|video|>' -}}
+{%- elif part_type in ['text', 'input_text', 'output_text'] -%}{{- part.get('text', '') -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+{%- for message in messages -%}
+{%- set role = message['role'] -%}
+{%- if role == 'user' -%}<|start|>user<|message|>{{- render_content(message['content']) -}}<|eot|>
+{%- elif role == 'tool' -%}
+{%- set tname = message.get('name') or message.get('tool_call_id') or 'tool' -%}
+{{- '<|start|>tool ' ~ tname ~ '<|message|><tool_output name="' ~ tname ~ '">\n' -}}
+{{- render_content(message['content']) -}}
+{{- '\n</tool_output><|eot|>' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%})JINJA";
+      check(jf.good(), "muse: temp chat_template.jinja written");
+    }
+    std::string note;
+    auto mf = text::open_chat_format("muse", tmp_dir.string(), "auto", &note);
+    check(mf != nullptr && note.find("Jinja") != std::string::npos, "muse: Jinja format opens (" + note + ")");
+    if (mf) {
+      json::Value msgs;
+      json::parse(R"([
+        {"role":"user","content":[
+          {"type":"text","text":"Check frame"},
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]},
+        {"role":"assistant","content":null,"tool_calls":[
+          {"id":"call_1","type":"function","function":{"name":"capture","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"call_1","content":[
+          {"type":"text","text":"before"},
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,BBBB"}},
+          {"type":"text","text":"after"}]},
+        {"role":"tool","tool_call_id":"call_1","content":[
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,CCCC"}},
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,DDDD"}}]}
+      ])", msgs);
+      text::ChatOptions opt;
+      opt.images = true;
+      std::string out, err;
+      const bool ok = mf->render(msgs, nullptr, opt, out, err);
+      check(ok && out.find("<|start|>user<|message|>Check frame<|patch|><|eot|>") != std::string::npos,
+            "muse: user image renders <|patch|>");
+      check(ok && out.find("<tool_output name=\"call_1\">\nbefore<|patch|>after\n</tool_output><|eot|>") != std::string::npos,
+            "muse: tool text+image renders <|patch|> between text parts");
+      check(ok && out.find("<tool_output name=\"call_1\">\n<|patch|><|patch|>\n</tool_output><|eot|>") != std::string::npos,
+            "muse: media-only tool result renders adjacent <|patch|> tokens in input order");
+      text::ChatOptions opt_off;
+      opt_off.images = false;
+      std::string out_off, err_off;
+      check(!mf->render(msgs, nullptr, opt_off, out_off, err_off),
+            "muse: tool image_url rejected when opt.images is false");
     }
   }
 

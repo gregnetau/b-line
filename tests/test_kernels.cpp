@@ -394,10 +394,11 @@ void test_dense_wide(xenithium::Device &dev) {
 void test_head_two_stage(xenithium::Device &dev) {
   using bf16 = sycl::ext::oneapi::bfloat16;
   auto &q = dev.compute();
-  // a card's head slice, a draft-vocabulary slice (ragged super tile), small; TP1's whole vocabulary (two parts of 7,760 tiles)
-  for (const int n : {124160, 49216, 4096, 248320}) {
+  // a card's head slice, a draft-vocabulary slice (ragged super tile), small; TP1's whole vocabulary (970 super tiles: one
+  // part, a sub-group holds 16 x 64 = 1,024); a row of 2,048 super tiles (two parts of 16,384 tiles: the split path)
+  for (const int n : {124160, 49216, 4096, 248320, 524288}) {
     const int NT = n / 16, P = kernels::head_select_parts(n);
-    expect(P == (n == 248320 ? 2 : 1), "head_select_parts: two parts for the whole vocabulary on one card, one for a TP2 slice");
+    expect(P == (n == 524288 ? 2 : 1), "head_select_parts: one part up to 1,024 super tiles (the whole vocabulary on one card), two past it");
     std::mt19937 rng(2800 + n);
     std::normal_distribution<float> nd(0.f, 3.f);
     const int R = 8;

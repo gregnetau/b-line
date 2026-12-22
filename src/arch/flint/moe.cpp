@@ -1,4 +1,5 @@
 #include "xenithium/arch/flint/moe.hpp"
+#include "xenithium/arch/common/dense_hint.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -129,7 +130,8 @@ MoeSet::MoeSet(Fabric &fab, const model::Checkpoint &ck, const load::DenseStore 
       w.shared = blob + static_cast<size_t>(E) * lay.bytes;
       w.shared_lay = slay;
       w.silu_tab = silu[static_cast<size_t>(c)];
-      w.router = dense.at(c, P + "gate.weight").dense();
+      const bool igpu = arch::card_integrated(fab.ze_device(static_cast<size_t>(c)));
+      w.router = arch::streamed_for(dense.at(c, P + "gate.weight").dense(), igpu);
       if (w.router.kind != k::DenseKind::bf16 || w.router.n != E || w.router.k != H) throw std::runtime_error("flint moe: the router must be bf16 [experts][hidden]");
     }
   }

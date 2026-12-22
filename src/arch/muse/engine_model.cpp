@@ -40,6 +40,8 @@
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/dense_hint.hpp"
+#include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/arch/muse/arch.hpp"
@@ -241,6 +243,7 @@ struct EngineModel::Impl {
   std::vector<std::vector<int>> tree_parents_;
   std::vector<std::vector<float>> logits_shards;
   std::unique_ptr<arch::HeadCands> cands;
+  std::unique_ptr<arch::TpGpuSampler> gpu_sampler;
   int fetch_arm = -1;
   int fetch_done = 0;
   using StepExec = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
@@ -877,7 +880,20 @@ struct EngineModel::Impl {
     }
     if (C > 1) wire_init();
     if (C == 4) lane_init();
-    if (!row_split) cands = std::make_unique<arch::HeadCands>(fab, cfg.vocab / C, head_rows);
+    for (int c = 0; c < C; ++c) {
+      kernels::w4_set_device_integrated(fab.compute(static_cast<size_t>(c)).get_device(),
+                                        arch::card_integrated(fab.ze_device(static_cast<size_t>(c))));
+      if (cs[static_cast<size_t>(c)].head.w) kernels::w4_set_cached(cs[static_cast<size_t>(c)].head.w);
+    }
+    if (!row_split) {
+      cands = std::make_unique<arch::HeadCands>(fab, cfg.vocab / C, head_rows);
+      if (const char *gs = std::getenv("XEN_GPU_SAMPLE"); !gs || std::string(gs) != "0") {
+        gpu_sampler = std::make_unique<arch::TpGpuSampler>();
+        std::vector<sycl::queue *> qs;
+        for (int c = 0; c < C; ++c) qs.push_back(&fab.compute(static_cast<size_t>(c)));
+        gpu_sampler->init(qs, std::min(head_rows, arch::TpGpuSampler::kMaxRows));
+      }
+    }
     {
       const char *ge = std::getenv("XEN_MUSE_GRAPHS");
       graphs_on = !ge || std::string(ge) != "0";
@@ -956,6 +972,9 @@ struct EngineModel::Impl {
 
   ~Impl() {
     step_graphs.clear();
+    gpu_sampler.reset();
+    for (const auto &S : cs)
+      if (S.head.w) kernels::w4_clear_cached(S.head.w);
     for (int c = 0; c < static_cast<int>(cs.size()); ++c) {
       sycl::queue &qc = fab.compute(static_cast<size_t>(c));
       try { qc.wait(); } catch (...) {}
@@ -3415,6 +3434,29 @@ std::vector<int> EngineModel::draft_parents(int slot) const {
 
 bool EngineModel::verifies_trees(std::span<const int> slots, std::span<const int>) const {
   return impl_->dflash != nullptr && impl_->opts.drafter_tree > 0 && slots.size() == 1;
+}
+
+bool EngineModel::device_sample() const {
+  return impl_->gpu_sampler != nullptr && !impl_->row_split;
+}
+
+bool EngineModel::sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) {
+  if (!impl_->gpu_sampler || impl_->row_split || !impl_->logits_on_device || rows < 1 || rows > impl_->verify_rows)
+    return false;
+  impl_->fetch_done = 0;
+  const int Vl = impl_->cfg.vocab / impl_->C;
+  std::vector<const float *> lptrs(static_cast<size_t>(impl_->C));
+  for (int c = 0; c < impl_->C; ++c)
+    lptrs[static_cast<size_t>(c)] = impl_->verify_logits_in_gu ? impl_->cs[static_cast<size_t>(c)].gu_f : impl_->cs[static_cast<size_t>(c)].logits_d;
+  return impl_->gpu_sampler->sample(lptrs, Vl, rows, reqs, nullptr, nullptr, out, /*round_bf16=*/false);
+}
+
+bool EngineModel::prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) {
+  if (!impl_->gpu_sampler || impl_->row_split || impl_->verify_logits_in_gu) return false;
+  const int Vl = impl_->cfg.vocab / impl_->C;
+  std::vector<const float *> lptrs(static_cast<size_t>(impl_->C));
+  for (int c = 0; c < impl_->C; ++c) lptrs[static_cast<size_t>(c)] = impl_->cs[static_cast<size_t>(c)].logits_d;
+  return impl_->gpu_sampler->sample(lptrs, Vl, 1, &req, nullptr, nullptr, &out, /*round_bf16=*/false);
 }
 
 int EngineModel::cand_tiles() const {

@@ -32,6 +32,7 @@ constexpr int kAbJBig = kGdnAbBigHeads;
 constexpr int kVCh = 64;  // v conv channels per work-item
 constexpr int kGateRun = 16;  // (row, head) gate / ln-decay indices per work-item
 
+
 template <int R, int J>
 class GrAb;
 class GrWin;
@@ -69,6 +70,14 @@ struct StateAt {
 template <int N>
 inline esimd::simd<float, N> round_bf16(esimd::simd<float, N> v) SYCL_ESIMD_FUNCTION {
   return esimd::simd<float, N>(esimd::simd<bf16, N>(v));
+}
+
+// N channels of a qkvz projection row as its readers take them, rounded to bf16: from the bf16 store
+// (GdnRowsScratch:yq16; the GEMM rounded the same fp32 value) or from the fp32 one, rounded here.
+template <int N>
+inline esimd::simd<float, N> load_yq(const float *f32, const bf16 *b16, size_t at) SYCL_ESIMD_FUNCTION {
+  if (b16) return esimd::block_load<bf16, N>(b16 + at);
+  return round_bf16<N>(esimd::block_load<float, N>(f32 + at));
 }
 template <int N>
 inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCTION {
@@ -240,6 +249,7 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   // qwen35: qkvz and out as W4 matrices, w4a16_gemm_pf. qwen38 --gdn-w4: each
   // matrix on its own (int4 qkvz with int8 out is legal); sc.a8 applies to the int8 ones, a W4 matrix runs W4A16.
   const bool w4q = w.qkvz4.w != nullptr;
+  bf16 *const yq16 = w4q ? nullptr : sc.yq16;  // the int8 qkvz stores bf16 when the caller gave yq16
   const int H = s.hidden, vh = s.vh(), kh = s.kh(), KW = s.key_w(), VW = s.val_w(), CC = s.conv_ch(), ldy = w.qkvz.n,
             ldab = s.ab_n();
   const int Tmax = m + kLog;
@@ -253,10 +263,10 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
 
   if (sc.x8.ready && (w4q || !sc.x8.row || sc.qkvz_ready)) throw std::invalid_argument("gdn_rows: owner-quantised x is for the int8 qkvz on W8A8 per row");
   if (sc.ab_in && sc.ab_ld < ldab) throw std::invalid_argument("gdn_rows: the owners' a | b rows' stride");
-  // 1 qkvz (raw fp32)
+  // 1 qkvz (raw fp32, or bf16 into yq16: every reader rounds it to bf16 first)
   if (!sc.qkvz_ready)
     ev.qkvz = traced(GdnStage::projections, w4q ? w4a16_gemm_pf(q, m, x, H, w.qkvz4.w, w.qkvz4.scales, sc.yq, ldy, w.qkvz4.n, H)
-                                                : pf_dense(q, m, w.qkvz, x, H, PfOut{sc.yq, nullptr, ldy}, sc.x8.ready ? &sc.x8 : sc.a8.on()));
+                                                : pf_dense(q, m, w.qkvz, x, H, PfOut{yq16 ? nullptr : sc.yq, yq16, ldy}, sc.x8.ready ? &sc.x8 : sc.a8.on()));
 
   // 2 a | b dots (gdn_rows_ab), unless the rows' owners made them
   if (!sc.ab_in) traced(GdnStage::projections, gdn_rows_ab(q, s, m, x, w, sc.ab, ldab));
@@ -296,8 +306,8 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
         auto seq = [=](int j) SYCL_ESIMD_FUNCTION -> esimd::simd<float, kD> {
           if (j < 3) return esimd::block_load<bf16, kD>(win + static_cast<size_t>(j) * CC + c0);
           const int t = j - 3;
-          const float *src = t < A ? logy + static_cast<size_t>(t) * ldy + c0 : yq + static_cast<size_t>(t - A) * ldy + c0;
-          return round_bf16<kD>(esimd::block_load<float, kD>(src));
+          if (t < A) return round_bf16<kD>(esimd::block_load<float, kD>(logy + static_cast<size_t>(t) * ldy + c0));
+          return load_yq<kD>(yq, yq16, static_cast<size_t>(t - A) * ldy + c0);
         };
         esimd::simd<float, kD * kGdnTaps> wt = esimd::block_load<bf16, kD * kGdnTaps>(conv + static_cast<size_t>(c0) * kGdnTaps);
         esimd::simd<float, kD> s0 = seq(t0), s1 = seq(t0 + 1), s2 = seq(t0 + 2);
@@ -326,8 +336,8 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
         auto seq = [=](int j) SYCL_ESIMD_FUNCTION -> esimd::simd<float, kVCh> {
           if (j < 3) return esimd::block_load<bf16, kVCh>(win + static_cast<size_t>(j) * CC + c0);
           const int t = j - 3;
-          const float *src = t < A ? logy + static_cast<size_t>(t) * ldy + c0 : yq + static_cast<size_t>(t - A) * ldy + c0;
-          return round_bf16<kVCh>(esimd::block_load<float, kVCh>(src));
+          if (t < A) return round_bf16<kVCh>(esimd::block_load<float, kVCh>(logy + static_cast<size_t>(t) * ldy + c0));
+          return load_yq<kVCh>(yq, yq16, static_cast<size_t>(t - A) * ldy + c0);
         };
         esimd::simd<float, kVCh * kGdnTaps> wt = esimd::block_load<bf16, kVCh * kGdnTaps>(conv + static_cast<size_t>(c0) * kGdnTaps);
         esimd::simd<float, kVCh> s0 = seq(t0), s1 = seq(t0 + 1), s2 = seq(t0 + 2);
@@ -392,8 +402,8 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
       auto seq = [=](int j) SYCL_ESIMD_FUNCTION -> esimd::simd<float, kCh> {
         if (j < 3) return esimd::block_load<bf16, kCh>(win + static_cast<size_t>(j) * CC + c0);
         const int t = j - 3;
-        const float *src = t < A ? logy + static_cast<size_t>(t) * ldy + c0 : yq + static_cast<size_t>(t - A) * ldy + c0;
-        return round_bf16<kCh>(esimd::block_load<float, kCh>(src));
+        if (t < A) return round_bf16<kCh>(esimd::block_load<float, kCh>(logy + static_cast<size_t>(t) * ldy + c0));
+        return load_yq<kCh>(yq, yq16, static_cast<size_t>(t - A) * ldy + c0);
       };
       const esimd::simd<float, kCh> w0 = seq(T), w1 = seq(T + 1), w2 = seq(T + 2);
       esimd::block_store<bf16, kCh>(wout + c0, esimd::simd<bf16, kCh>(w0));
@@ -412,8 +422,8 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
         auto seq = [=](int j) SYCL_ESIMD_FUNCTION -> esimd::simd<float, kCh> {
           if (j < 3) return esimd::block_load<bf16, kCh>(win + static_cast<size_t>(j) * CC + c0);
           const int t = j - 3;
-          const float *src = t < A ? logy + static_cast<size_t>(t) * ldy + c0 : yq + static_cast<size_t>(t - A) * ldy + c0;
-          return round_bf16<kCh>(esimd::block_load<float, kCh>(src));
+          if (t < A) return round_bf16<kCh>(esimd::block_load<float, kCh>(logy + static_cast<size_t>(t) * ldy + c0));
+          return load_yq<kCh>(yq, yq16, static_cast<size_t>(t - A) * ldy + c0);
         };
         const esimd::simd<float, kCh> w0 = seq(T), w1 = seq(T + 1), w2 = seq(T + 2);
         esimd::block_store<bf16, kCh>(sw + c0, esimd::simd<bf16, kCh>(w0));
@@ -438,7 +448,7 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   if (st.snap_pos >= 0 && st.rec) throw std::invalid_argument("gdn_rows: a snapshot takes the host's position and state (no rec)");
   if (fold) {
     traced(GdnStage::state, launch_row_core<kRcLead>(q, s, m, st.pos, st, sc));
-    const GdnScanNorm nm{sc.yq + CC, ldy, w.norm, eps, sc.y, s.swish};
+    const GdnScanNorm nm{sc.yq + CC, ldy, w.norm, eps, sc.y, s.swish, yq16 ? yq16 + CC : nullptr};
     sycl::event pre;  // the scan's precompute, its own stage
     if (st.snap_pos >= 0) {  // the scan in two parts around snap_pos, S copied out between them
       traced(GdnStage::state, gdn_scan(q, s, m, st.pos, accept, sc.qn, sc.kn, sc.cv, sc.gate, sc.lgate, st.S, sc.o, sc.scan, nm, 1, st.snap_pos, &pre));
@@ -465,7 +475,7 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
       const esimd::simd<float, kD> ov = esimd::block_load<bf16, kD>(o + static_cast<size_t>(r) * VW + hv * kD);
       const float rr = rsqrt_ieee(esimd::reduce<float>(ov * ov, std::plus<>()) / static_cast<float>(kD) + eps);
       const esimd::simd<float, kD> wn = esimd::block_load<bf16, kD>(nw);
-      const esimd::simd<float, kD> z = round_bf16<kD>(esimd::block_load<float, kD>(yq + static_cast<size_t>(r) * ldy + CC + hv * kD));
+      const esimd::simd<float, kD> z = load_yq<kD>(yq, yq16, static_cast<size_t>(r) * ldy + CC + hv * kD);
       esimd::simd<float, kD> gate = sigmoid_v<kD>(z);
       if (swish) gate = z * gate;  // qwen35: silu(z) = z sigmoid(z), the decode core's expression
       const esimd::simd<float, kD> yv = ov * rr * wn * gate;
@@ -504,7 +514,7 @@ sycl::event gdn_rows_qkvz(sycl::queue &q, const GdnShape &s, int m, const bf16 *
   const bool w4q = w.qkvz4.w != nullptr;
   if (sc.x8.ready && (w4q || !sc.x8.row)) throw std::invalid_argument("gdn_rows_qkvz: owner-quantised x is for the int8 qkvz on W8A8 per row");
   const sycl::event e = w4q ? w4a16_gemm_pf(q, m, x, s.hidden, w.qkvz4.w, w.qkvz4.scales, sc.yq, w.qkvz.n, w.qkvz4.n, s.hidden)
-                            : pf_dense(q, m, w.qkvz, x, s.hidden, PfOut{sc.yq, nullptr, w.qkvz.n}, sc.x8.ready ? &sc.x8 : sc.a8.on());
+                            : pf_dense(q, m, w.qkvz, x, s.hidden, PfOut{sc.yq16 ? nullptr : sc.yq, sc.yq16, w.qkvz.n}, sc.x8.ready ? &sc.x8 : sc.a8.on());
   if (sc.trace) sc.trace->add(static_cast<int>(GdnStage::projections), e);
   return e;
 }

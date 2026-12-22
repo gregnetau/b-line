@@ -9,8 +9,11 @@
 #include <cstdlib>
 #include <cmath>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/math.hpp>
@@ -427,7 +430,55 @@ static_assert(kQsaMinChunk >= kQsaTopBlocks && kQsaMaxBlocks <= kSelLists * kQsa
 class QsaSelChunkK;
 class QsaSelMergeK;
 class QsaSelRowsK;
+class QsaSelRowsFastK;
 class QsaSelNK;
+
+struct QsaTmBuf {
+  sycl::queue q;
+  std::mutex mu;
+  uint32_t *ptr = nullptr;
+  size_t cap = 0;
+  explicit QsaTmBuf(const sycl::queue &qq) : q(qq) {}
+};
+std::mutex g_qsa_tm_mu;
+std::vector<std::unique_ptr<QsaTmBuf>> g_qsa_tm;
+
+struct QsaTmLease {
+  uint32_t *ptr = nullptr;
+  std::unique_lock<std::mutex> lock;
+};
+
+QsaTmLease qsa_tm_acquire(sycl::queue &q, size_t need) {
+  QsaTmBuf *b = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_qsa_tm_mu);
+    for (auto &x : g_qsa_tm)
+      if (x->q == q) { b = x.get(); break; }
+    if (!b) {
+      g_qsa_tm.push_back(std::make_unique<QsaTmBuf>(q));
+      b = g_qsa_tm.back().get();
+    }
+  }
+  // Per-queue mutex only: never blocks other card queues, serializes same-queue grows/submits cleanly.
+  std::unique_lock<std::mutex> qlk(b->mu);
+  if (b->cap < need) {
+    if (b->ptr) {
+      q.wait();
+      sycl::free(b->ptr, q.get_context());
+      b->ptr = nullptr;
+      b->cap = 0;
+    }
+    b->ptr = sycl::malloc_device<uint32_t>(need, q);
+    if (!b->ptr) throw std::bad_alloc();
+    b->cap = need;
+  }
+  return QsaTmLease{b->ptr, std::move(qlk)};
+}
+
+bool qsa_pf_score_xl_on() {
+  const char *e = std::getenv("XEN_QSA_PF_SCORE_XL");
+  return !e || !*e || (std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0);
+}
 }  // namespace
 
 // The same native BF16 DPAS instruction as QsaScoreK, but transpose the
@@ -643,6 +694,123 @@ sycl::event qsa_select_rows(sycl::queue &q, int rows, const uint32_t *score, int
     });
   });
 }
+
+namespace {
+inline uint32_t qsa_tile_floor(sycl::nd_item<1> it, const SelSlm &m, const uint32_t *tmr, int nt_full, int K) {
+  const auto grp = it.get_group();
+  const auto sg = it.get_sub_group();
+  const int li = static_cast<int>(it.get_local_id(0)), L = kSelItems;
+  // Exact 3-pass 8-bit radix descent over up to 16,384 tile-group maxima (provable lower bound of K-th key!)
+  int ng = nt_full <= 16384 ? nt_full : 16384;
+  const int n = (ng + L - 1) / L;
+  static_assert(16384 / kSelItems <= 16, "qsa_tile_floor v[16] fits up to 16,384 tile maxima");
+  uint32_t v[16];
+  uint32_t mx = 0, mn = 0xFFFFFFFFu;
+  int nv = 0;
+  for (int j = 0; j < n; ++j) {
+    const int g = li + j * L;
+    if (g < ng) {
+      uint32_t mv = 0;
+      if (nt_full <= 16384) {
+        mv = tmr[g];
+      } else {
+        const int a = static_cast<int>((static_cast<int64_t>(g) * nt_full) / ng);
+        const int b = static_cast<int>((static_cast<int64_t>(g + 1) * nt_full) / ng);
+        for (int t = a; t < b; ++t) mv = tmr[t] > mv ? tmr[t] : mv;
+      }
+      v[nv++] = mv;
+      mx = mv > mx ? mv : mx;
+      mn = mv < mn ? mv : mn;
+    }
+  }
+  const uint32_t hi = sycl::reduce_over_group(grp, mx, sycl::maximum<uint32_t>());
+  const uint32_t lo = sycl::reduce_over_group(grp, mn, sycl::minimum<uint32_t>());
+  if (hi == lo) return hi;
+  int left = 32 - sycl::clz(hi ^ lo);
+  uint32_t prefix = left == 32 ? 0u : (hi >> left) << left;
+  int need = K;
+  uint32_t *H = m.hist + 256;
+  int32_t *S = m.sh + 4;
+  for (int p = 0; p < 3 && left > 0; ++p) {
+    const int wdt = left < 8 ? left : 8, shift = left - wdt;
+    const uint32_t dmask = (1u << wdt) - 1u, himask = left == 32 ? 0u : ~((1u << left) - 1u);
+    for (int i = li; i < 256; i += L) H[i] = 0;
+    sycl::group_barrier(grp);
+    for (int j = 0; j < nv; ++j)
+      if ((v[j] & himask) == prefix)
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(
+            H[(v[j] >> shift) & dmask])
+            .fetch_add(1u);
+    sycl::group_barrier(grp);
+    if (sg.get_group_linear_id() == 0) topk::digit_from_top(sg, H, dmask, need, S);
+    sycl::group_barrier(grp);
+    need -= S[1];
+    prefix |= static_cast<uint32_t>(S[0]) << shift;
+    left = shift;
+  }
+  sycl::group_barrier(grp);
+  return prefix;
+}
+
+// Tile-maxima accelerated exact top-512 selector (bit-identical to qsa_select_rows):
+// Mirrors ds41 attn_idx_select_fast: computes exact 3-pass K-th floor over ALL nt_full 16-key tile maxima,
+// then each of the 1,024 work-items scans ONLY its contiguous tile range [g0, g1) where tmr[tl] >= kfloor!
+sycl::event qsa_select_rows_fast(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound,
+                                 const QsaScratch &sc, const uint32_t *tm, int tm_stride) {
+  if (!tm || bound < 12288) return qsa_select_rows(q, rows, score, stride, nblk, bound, sc);
+  int32_t *sel = sc.sel, *sel_n = sc.sel_n;
+  constexpr int K = kQsaTopBlocks;
+  return q.submit([&](sycl::handler &h) {
+    const SelLocal loc(h);
+    h.parallel_for<QsaSelRowsFastK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kSelItems, kSelItems), [=](sycl::nd_item<1> it) {
+      const int r = static_cast<int>(it.get_group(0));
+      const int N = sycl::clamp(nblk[r], 0, bound);
+      const uint32_t *keys = score + static_cast<size_t>(r) * stride;
+      const int nt_full = N / 16;
+      if (nt_full < 768 || nt_full > 16384) {
+        topk_long_wg(it, loc.slm(), loc.cand(), N, [=](int i) { return keys[i]; }, [](int i) { return i; }, K, sel + r * K, sel_n + r);
+        return;
+      }
+      const uint32_t *tmr = tm + static_cast<size_t>(r) * tm_stride;
+      const uint32_t kfloor = qsa_tile_floor(it, loc.slm(), tmr, nt_full, K);
+      const int li = static_cast<int>(it.get_local_id(0));
+      const int nt = (N + 15) / 16;
+      const int g0 = static_cast<int>((static_cast<int64_t>(li) * nt) / kSelItems);
+      const int g1 = static_cast<int>((static_cast<int64_t>(li + 1) * nt) / kSelItems);
+      const auto grp = it.get_group();
+      int cnt = 0;
+      for (int tl = g0; tl < g1; ++tl) {
+        if (tl < nt_full && tmr[tl] < kfloor) continue;
+        const int r1 = sycl::min(N, (tl + 1) * 16);
+        for (int i = tl * 16; i < r1; ++i) cnt += keys[i] >= kfloor;
+      }
+      const int at = sycl::exclusive_scan_over_group(grp, cnt, sycl::plus<int>());
+      const int nc = sycl::reduce_over_group(grp, cnt, sycl::plus<int>());
+      const auto cand = loc.cand();
+      if (nc >= K && nc <= cand.cap) {
+        int o = at;
+        for (int tl = g0; tl < g1; ++tl) {
+          if (tl < nt_full && tmr[tl] < kfloor) continue;
+          const int r1 = sycl::min(N, (tl + 1) * 16);
+          for (int i = tl * 16; i < r1; ++i) {
+            const uint32_t kv = keys[i];
+            if (kv >= kfloor) {
+              cand.key[o] = kv;
+              cand.idx[o] = i;
+              ++o;
+            }
+          }
+        }
+        sycl::group_barrier(grp);
+        topk::topk_wg(it, loc.slm(), nc, [](int) { return true; }, [&](int j) { return cand.key[j]; }, [&](int j) { return cand.idx[j]; }, K,
+                      sel + r * K, sel_n + r);
+      } else {
+        topk_long_wg(it, loc.slm(), loc.cand(), N, [=](int i) { return keys[i]; }, [](int i) { return i; }, K, sel + r * K, sel_n + r);
+      }
+    });
+  });
+}
+}  // namespace
 
 namespace {
 
@@ -1284,11 +1452,14 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
     // the prefill's tiling: kQsaPfTiles per work-group, or (the split by tokens) a row's whole half
     constexpr int kPf = SPLIT ? kQsaSplitPfTiles : kQsaPfTiles;
     if (tpw == kPf) {
-      if constexpr (G == 8 && !SPLIT)  // the prefill on integer XMX (qsa_pf.cpp / qsa_pf2.cpp), int8-v4 KV only; off unless XEN_QSA_PF_XMX
-        if (s.kv == QsaKv::i8v4) {
+      if constexpr (G == 8 && !SPLIT)  // the prefill on integer XMX (qsa_pf2_xl.cpp): int8 and int8-v4 KV (XEN_QSA_PF_XMX=0 disables)
+        if (s.kv == QsaKv::i8 || s.kv == QsaKv::i8v4) {
           const int xm = qsa_pf_xmx_mode();
-          if (xm >= 2) return qsa_attn_pf2(q, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part, xm == 3);
-          if (xm != 0) return qsa_attn_pf_xmx(q, s.kv, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part);
+          if (xm >= 2)
+            return qsa_attn_pf2(q, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part, xm == 3,
+                                s.kv == QsaKv::i8);
+          if (xm != 0 && s.kv == QsaKv::i8v4)
+            return qsa_attn_pf_xmx(q, s.kv, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part);
         }
       switch (s.kv) {
         case QsaKv::i8: return attn<QsaKv::i8, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);
@@ -1758,9 +1929,17 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     const QsaScratch u = batch_of(b);
     const int blk_bound = static_cast<int>((bound ? *bound : pos0 + b + rows) / kQsaCompress);  // >= the batch's largest nblk
     if (blk_bound <= kQsaTopBlocks) return false;
-    e.score = traced(QsaStage::score, score<false>(q, rows, c, pos, blk_bound, u, stride));
-    // one select launch at any depth, a work-group per row (an exact top-k: the same bits as qsa_select)
-    e.select = traced(QsaStage::select, qsa_select_rows(q, rows, u.score, stride, u.nblk, blk_bound, u));
+    if (qsa_pf_score_xl_on() && rows >= 8 && blk_bound >= 8192) {
+      const int tm_stride = (blk_bound + 15) / 16;
+      QsaTmLease tm_lease = blk_bound >= 12288 ? qsa_tm_acquire(q, static_cast<size_t>(rows) * tm_stride) : QsaTmLease{};
+      uint32_t *tm = tm_lease.ptr;
+      e.score = traced(QsaStage::score, qsa_score_rows_xl(q, rows, c, pos.rec, pos.stride, pos.seg_rows, blk_bound, u.iq, stride, u.score, tm, tm_stride));
+      e.select = traced(QsaStage::select, qsa_select_rows_fast(q, rows, u.score, stride, u.nblk, blk_bound, u, tm, tm_stride));
+    } else {
+      e.score = traced(QsaStage::score, score<false>(q, rows, c, pos, blk_bound, u, stride));
+      // one select launch at any depth, a work-group per row (an exact top-k: the same bits as qsa_select)
+      e.select = traced(QsaStage::select, qsa_select_rows(q, rows, u.score, stride, u.nblk, blk_bound, u));
+    }
     e.merge_sel = e.select;
     return true;
   };

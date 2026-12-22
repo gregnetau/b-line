@@ -4,6 +4,7 @@
 #include "xenithium/model/config.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "../src/arch/nemochonk/iq_grids.hpp"
+#include "../src/arch/nemochonk/tree_ref.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/util/json.hpp"
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include "../src/arch/nemochonk/prefill.hpp"
 #include "../src/arch/nemochonk/placement.hpp"
 #include "../src/arch/nemochonk/serve_options.hpp"
+#include "../src/arch/nemochonk/multislot_draft.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include <filesystem>
 #include <fstream>
@@ -471,16 +473,62 @@ static void check_dblaze_16row_gpusample() {
 
   // Check resolve_dflash_depth for --drafter-depth and --drafter-tree-wide (11..15 and clamp above 15).
   {
+    // Zero-flag NemoChonk MoE-optimal defaults: TP<=2 -> wide=5, cut=0.08; TP4 -> wide=7, cut=0.25
+    serve::Options z;
+    z.tp = 2;
+    check(arch::nemochonk::resolve_dflash_tree(z) == 7, "zero-flag default tree == 7");
+    check(arch::nemochonk::resolve_dflash_tree_wide(z) == 5, "zero-flag TP2 default tree_wide == 5");
+    check(arch::nemochonk::resolve_dflash_depth(z) == 5, "zero-flag TP2 default depth == 5");
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(z) - 0.08) < 1e-9, "zero-flag TP2 default cut == 0.08");
+    z.tp = 1;
+    check(arch::nemochonk::resolve_dflash_tree_wide(z) == 5, "zero-flag TP1 default tree_wide == 5");
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(z) - 0.08) < 1e-9, "zero-flag TP1 default cut == 0.08");
+    z.tp = 4;
+    check(arch::nemochonk::resolve_dflash_tree_wide(z) == 7, "zero-flag TP4 default tree_wide == 7");
+    check(arch::nemochonk::resolve_dflash_depth(z) == 7, "zero-flag TP4 default depth == 7");
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(z) - 0.25) < 1e-9, "zero-flag TP4 default cut == 0.25");
+    z.tp = 2;
+    z.drafter_cut = 0.25;
+    z.drafter_cut_explicit = true;
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(z) - 0.25) < 1e-9, "explicit --drafter-cut 0.25 wins on TP2");
+
+    // Explicit --drafter-tree 0 disables tree mode and keeps global chain cut default (0.02)
+    {
+      serve::Options c;
+      c.drafter_tree = 0;
+      c.drafter_tree_explicit = true;
+      check(arch::nemochonk::resolve_dflash_tree(c) == 0, "explicit --drafter-tree 0 disables tree");
+      check(std::fabs(arch::nemochonk::resolve_dflash_cut(c) - 0.02) < 1e-9, "chain mode keeps default cut 0.02");
+      c.drafter_cut = 0.0;
+      c.drafter_cut_explicit = true;
+      check(std::fabs(arch::nemochonk::resolve_dflash_cut(c)) < 1e-9, "explicit --drafter-cut 0.0 honored");
+    }
+
+    // Explicit CLI overrides must always win
     serve::Options o;
     o.drafter_depth = 0;
     o.drafter_tree_wide = 11;
+    o.drafter_tree_wide_explicit = true;
     check(arch::nemochonk::resolve_dflash_depth(o) == 11, "tree-wide 11 -> depth 11 (12 rows)");
     o.drafter_tree_wide = 15;
-    check(arch::nemochonk::resolve_dflash_depth(o) == 15, "tree-wide 15 -> depth 15 (16 rows)");
+    o.drafter_cut = 0.02;
+    o.drafter_cut_explicit = true;
+    check(arch::nemochonk::resolve_dflash_depth(o) == 15, "explicit tree-wide 15 -> depth 15 (16 rows)");
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(o) - 0.02) < 1e-9, "explicit cut 0.02 honored");
+    o.drafter_cut = 0.0;
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(o)) < 1e-9, "explicit cut 0.0 honored in tree mode");
     o.drafter_tree_wide = 24;
     check(arch::nemochonk::resolve_dflash_depth(o) == 15, "tree-wide >15 clamped to 15 (16 rows)");
     o.drafter_depth = 9;
     check(arch::nemochonk::resolve_dflash_depth(o) == 9, "explicit --drafter-depth wins over tree-wide");
+    check(arch::nemochonk::resolve_dflash_tree(o) == 0, "explicit --drafter-depth without --drafter-tree uses chain");
+    o.drafter_tree = 7;
+    o.drafter_tree_explicit = true;
+    check(arch::nemochonk::resolve_dflash_tree(o) == 7, "explicit --drafter-tree 7 honored alongside --drafter-depth");
+    o.drafter_int4 = 1;
+    check(arch::nemochonk::resolve_dflash_dense_bytes(o) == 4, "--drafter-int4 1 maps to dense_bytes=4 (INT4 RTN)");
+    o.drafter_int4 = 0;
+    check(arch::nemochonk::resolve_dflash_dense_bytes(o) == 1, "--drafter-int4 0 maps to dense_bytes=1 (INT8)");
   }
 
   // Exercise full 16-row verify + GPU sample at T=1.0, top_p=0.95 through real BatchEngine (zero CPU logits fallback!).
@@ -611,6 +659,200 @@ void check_mixed_2xb60_iq3s_and_plan() {
   std::filesystem::remove_all(tmp_pack, ec);
 }
 
+static void check_issue72_shared_multislot_drafting() {
+  using arch::nemochonk::kMaxMultiVerifyRows;
+  using arch::nemochonk::multi_slot_draft_depth;
+  using arch::nemochonk::pack_slot_rows_sig;
+  using arch::nemochonk::plan_dflash_chunks;
+
+  // Adaptive per-slot depth across C=1..8 for DBlaze-2 (depth=5) and MTP-3 (depth=3)
+  check(multi_slot_draft_depth(5, 1, 8) == 5, "C=1 untouched at d=5");
+  check(multi_slot_draft_depth(5, 2, 8) == 5, "C=2 -> d=5 (12 rows <= 16)");
+  check(multi_slot_draft_depth(5, 3, 8) == 4, "C=3 -> d=4 (15 rows <= 16)");
+  check(multi_slot_draft_depth(5, 4, 8) == 3, "C=4 -> d=3 (16 rows <= 16)");
+  check(multi_slot_draft_depth(5, 5, 8) == 2, "C=5 -> d=2 (15 rows <= 16)");
+  check(multi_slot_draft_depth(5, 6, 8) == 1, "C=6 -> d=1 (12 rows <= 16)");
+  check(multi_slot_draft_depth(5, 7, 8) == 1, "C=7 -> d=1 (14 rows <= 16)");
+  check(multi_slot_draft_depth(5, 8, 8) == 1, "C=8 -> d=1 (16 rows <= 16)");
+  check(multi_slot_draft_depth(5, 9, 8) == 0, "C>slots -> 0");
+  check(multi_slot_draft_depth(15, 2, 4) == 7, "C=2 high base_d capped to 7 (16 rows)");
+  check(multi_slot_draft_depth(3, 4, 4) == 3, "MTP-3 C=4 -> d=3 (16 rows)");
+  // A/B fallback toggle (multi_row_cap=0 forces plain for C>1, keeps C=1 intact)
+  check(multi_slot_draft_depth(5, 1, 4, 0) == 5, "cap=0 keeps C=1");
+  check(multi_slot_draft_depth(5, 2, 4, 0) == 0, "cap=0 disables C=2");
+
+  // Every valid C=2..8 strictly obeys C * (1 + d) <= 16
+  for (int base_d : {1, 3, 5, 7, 15}) {
+    for (int c = 2; c <= 8; ++c) {
+      const int d = multi_slot_draft_depth(base_d, c, 8);
+      check(c * (1 + d) <= kMaxMultiVerifyRows, "row budget invariant");
+    }
+  }
+
+  // DFlash chunk planner: C=4 normal case fits in 1 single batched pass
+  {
+    const std::vector<int> grp = {0, 1, 2, 3};
+    const std::vector<int> p0 = {100, 200, 300, 400};
+    const std::vector<int> keep = {1, 4, 2, 3};
+    const auto chunks = plan_dflash_chunks(grp, p0, keep, /*block_rows=*/4, /*ctx=*/16384);
+    check(chunks.size() == 1 && chunks[0].seg_idx.size() == 4 && chunks[0].ctx_rows == 4,
+          "C=4 block=4 fits in 1 chunk");
+  }
+
+  // DFlash chunk planner: near-EOF slot splits cleanly so p0 + ctx_rows <= ctx never violates
+  {
+    const std::vector<int> grp = {0, 1};
+    const std::vector<int> p0 = {16383, 100};
+    const std::vector<int> keep = {1, 4};
+    const auto chunks = plan_dflash_chunks(grp, p0, keep, /*block_rows=*/0, /*ctx=*/16384);
+    check(chunks.size() == 2 && chunks[0].ctx_rows == 1 && chunks[1].ctx_rows == 4,
+          "near-EOF slot splits cleanly");
+    for (const auto &ch : chunks) {
+      check(static_cast<int>(ch.seg_idx.size()) * ch.ctx_rows <= kMaxMultiVerifyRows, "chunk rows <= 16");
+      for (int s : ch.seg_idx)
+        check(p0[static_cast<size_t>(s)] + ch.ctx_rows <= 16384, "chunk ctx bound");
+    }
+  }
+
+  // DFlash chunk planner: asymmetric high keep splits cleanly so cn * ctx_rows <= 16
+  {
+    const std::vector<int> grp = {0, 1};
+    const std::vector<int> p0 = {50, 60};
+    const std::vector<int> keep = {10, 2};
+    const auto chunks = plan_dflash_chunks(grp, p0, keep, /*block_rows=*/4, /*ctx=*/16384);
+    check(chunks.size() == 2 && chunks[0].ctx_rows == 10 && chunks[1].ctx_rows == 2,
+          "asymmetric keep > 8 splits into 2 chunks");
+  }
+
+  // Lossless 60-bit multi-slot graph key signature bijection checks
+  {
+    const int sl_a[4] = {0, 1, 2, 3}, rw_a[4] = {4, 4, 4, 4};
+    const int sl_b[4] = {0, 1, 2, 4}, rw_b[4] = {4, 4, 4, 4};
+    const int sl_c[4] = {0, 1, 2, 3}, rw_c[4] = {4, 4, 4, 3};
+    const int sl_d[8] = {0, 1, 2, 3, 4, 5, 6, 7}, rw_d[8] = {2, 2, 2, 2, 2, 2, 2, 2};
+    const uint64_t sa = pack_slot_rows_sig(sl_a, rw_a, 4);
+    const uint64_t sb = pack_slot_rows_sig(sl_b, rw_b, 4);
+    const uint64_t sc = pack_slot_rows_sig(sl_c, rw_c, 4);
+    const uint64_t sd = pack_slot_rows_sig(sl_d, rw_d, 8);
+    check(sa != sb && sa != sc && sb != sc && sa != sd, "slot_rows_sig collision-free");
+    check(pack_slot_rows_sig(sl_a, rw_a, 4) == sa, "slot_rows_sig deterministic");
+  }
+}
+
+void check_v143_tree_gdp_and_masks() {
+  using namespace xenithium::nemochonk;
+  // 1. Validate build_tree_masks on a 12-node branching tree (depth 4, multiple siblings + backtracks)
+  //       0
+  //     / | \
+  //    1  5  9
+  //   /\  |\  \
+  //  2  4 6 8  10
+  //  |    |     \
+  //  3    7      11
+  const int par[12] = {-1, 0, 1, 2, 1, 0, 5, 6, 5, 0, 9, 10};
+  int32_t out_p[kMaxTreeVerifyRows]{};
+  uint32_t out_m[kMaxTreeVerifyRows]{};
+  int out_d[kMaxTreeVerifyRows]{};
+  const int max_d = build_tree_masks(par, 12, out_p, out_m, out_d);
+  check(max_d == 3, "tree max depth == 3");
+  check(out_m[0] == 0b000000000001u, "mask[0]");
+  check(out_m[3] == ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3)), "mask[3]");
+  check(out_m[4] == ((1u << 0) | (1u << 1) | (1u << 4)), "mask[4]");
+  check(out_m[7] == ((1u << 0) | (1u << 5) | (1u << 6) | (1u << 7)), "mask[7]");
+  check(out_m[8] == ((1u << 0) | (1u << 5) | (1u << 8)), "mask[8]");
+  check(out_m[11] == ((1u << 0) | (1u << 9) | (1u << 10) | (1u << 11)), "mask[11]");
+  check(out_d[7] == 3 && out_d[8] == 2 && out_d[11] == 3, "tree depths");
+
+  // Reject malformed parent arrays
+  bool bad_threw = false;
+  try {
+    const int bad_root[2] = {0, 0};
+    build_tree_masks(bad_root, 2, out_p, out_m, out_d);
+  } catch (const std::invalid_argument &) {
+    bad_threw = true;
+  }
+  check(bad_threw, "reject bad root parent");
+  bad_threw = false;
+  try {
+    const int bad_order[3] = {-1, 2, 0};
+    build_tree_masks(bad_order, 3, out_p, out_m, out_d);
+  } catch (const std::invalid_argument &) {
+    bad_threw = true;
+  }
+  check(bad_threw, "reject non-preorder parent");
+
+  // 2. Exact tree-GDP vs sequential step-by-step GDP equivalence across all 12 tree nodes!
+  constexpr int LH = 2, K = 8, V = 8, U = 3, N = 12;
+  const int q_w = LH * K, v_w = LH * V;
+  const int ch = (1 + U) * q_w + U * v_w;
+  const int stride_qkvg = ch + v_w;
+  const int ab_stride = 16;
+  const size_t hsz = 3 * static_cast<size_t>(ch);
+  const size_t ssz = static_cast<size_t>(v_w) * K;
+
+  auto det = [](size_t idx, float scale) -> float {
+    uint64_t x = (static_cast<uint64_t>(idx) + 1ull) * 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    x ^= (x >> 31);
+    return (static_cast<float>(x & 0xffffu) / 32768.f - 1.f) * scale;
+  };
+
+  std::vector<float> qkvg(N * stride_qkvg), ab_in(N * ab_stride), conv_w(ch * 4), a_p(LH), dt_b(LH), norm_w(v_w);
+  std::vector<float> init_h(hsz), init_s(ssz);
+  for (size_t i = 0; i < qkvg.size(); ++i) qkvg[i] = det(i + 10, 0.5f);
+  for (size_t i = 0; i < ab_in.size(); ++i) ab_in[i] = det(i + 200, 0.7f);
+  for (size_t i = 0; i < conv_w.size(); ++i) conv_w[i] = det(i + 500, 0.4f);
+  for (int i = 0; i < LH; ++i) {
+    a_p[i] = -0.3f - 0.1f * i;
+    dt_b[i] = 0.2f * i - 0.1f;
+  }
+  for (size_t i = 0; i < norm_w.size(); ++i) norm_w[i] = 0.8f + det(i + 900, 0.2f);
+  for (size_t i = 0; i < hsz; ++i) init_h[i] = det(i + 1200, 0.3f);
+  for (size_t i = 0; i < ssz; ++i) init_s[i] = det(i + 2500, 0.2f);
+
+  std::vector<float> tree_h = init_h, tree_s = init_s;
+  std::vector<float> h_tape(N * hsz, 0.f), s_tape(N * ssz, 0.f), tree_out(N * v_w, 0.f);
+  gdp_tree_step_ref(LH, K, V, U, N, out_p, qkvg.data(), ab_in.data(), ab_stride, conv_w.data(), a_p.data(),
+                    dt_b.data(), norm_w.data(), tree_h.data(), tree_s.data(), h_tape.data(), s_tape.data(),
+                    tree_out.data());
+
+  // For EVERY node r in 0..11, walk its exact root->r path step-by-step (rows=1) and compare!
+  for (int target = 0; target < N; ++target) {
+    std::vector<int> path;
+    for (int cur = target; cur >= 0; cur = par[cur]) path.push_back(cur);
+    std::reverse(path.begin(), path.end());
+    std::vector<float> sh = init_h, ss = init_s, ht1(hsz), st1(ssz), sout(v_w);
+    for (int node : path) {
+      gdp_tree_step_ref(LH, K, V, U, 1, nullptr, qkvg.data() + static_cast<size_t>(node) * stride_qkvg,
+                        ab_in.data() + static_cast<size_t>(node) * ab_stride, ab_stride, conv_w.data(), a_p.data(),
+                        dt_b.data(), norm_w.data(), sh.data(), ss.data(), ht1.data(), st1.data(), sout.data());
+    }
+    float max_out_err = 0.f, max_h_err = 0.f, max_s_err = 0.f;
+    for (int j = 0; j < v_w; ++j)
+      max_out_err = std::fmax(max_out_err, std::fabs(tree_out[static_cast<size_t>(target) * v_w + j] - sout[j]));
+    for (size_t j = 0; j < hsz; ++j)
+      max_h_err = std::fmax(max_h_err, std::fabs(h_tape[static_cast<size_t>(target) * hsz + j] - sh[j]));
+    for (size_t j = 0; j < ssz; ++j)
+      max_s_err = std::fmax(max_s_err, std::fabs(s_tape[static_cast<size_t>(target) * ssz + j] - ss[j]));
+    check(max_out_err < 1e-6f && max_h_err < 1e-6f && max_s_err < 1e-6f,
+          "tree-GDP node output/state must match sequential step-by-step GDP (<1e-6)");
+  }
+
+  // 3. Verify in-place KV compaction map preserves exact accepted path rows
+  std::vector<int> kv(16);
+  for (int i = 0; i < 16; ++i) kv[i] = 100 + i;
+  TreeCompactMap cm{};
+  cm.n = 4;
+  cm.src[0] = 0;
+  cm.src[1] = 5;
+  cm.src[2] = 6;
+  cm.src[3] = 7;
+  for (int i = 0; i < cm.n; ++i)
+    if (cm.src[i] != i) kv[i] = kv[cm.src[i]];
+  check(kv[0] == 100 && kv[1] == 105 && kv[2] == 106 && kv[3] == 107, "in-place tree KV compaction");
+}
+
 int main() try {
   check(nemochonk::configured_chunk(128) == 128 && nemochonk::configured_chunk(1024) == 1024 &&
             nemochonk::configured_chunk(4096) == 4096,
@@ -710,6 +952,8 @@ int main() try {
   check_issue72_options_and_multislot();
   check_dblaze_16row_gpusample();
   check_mixed_2xb60_iq3s_and_plan();
+  check_issue72_shared_multislot_drafting();
+  check_v143_tree_gdp_and_masks();
   const auto &entries = model::arch_registry();
   check(std::count_if(entries.begin(), entries.end(),
                       [](const auto &a) { return a.id == "nemochonk" && a.model_type == "nemochonk"; }) == 1,

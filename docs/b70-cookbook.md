@@ -40,7 +40,7 @@ off, one card gives 141 tok/s for one user ([proof](../proof/PROOF.md)).
 
 **Kernel.** Upstream Xenithium lists the stock Ubuntu 26.04 kernel (7.0) for B70 cards. Every number here ran on 7.3.7;
 we have not run this port on 7.0 ourselves. Two replications did, on the stock Ubuntu kernel 7.0.0-44 with runtime 26.44
-([#1](https://github.com/nxtlvlyt/b-line/issues/1), [#2](https://github.com/nxtlvlyt/b-line/issues/2); numbers in the README's [Replications](../README.md#replications)): both ran clean, quality 34/34.
+([#1](https://github.com/nxtlvlyt/b-line/issues/1), [#2](https://github.com/nxtlvlyt/b-line/issues/2); numbers in the README's [Replications](upstream-reference.md#replications)): both ran clean, quality 34/34.
 The driver memory compression that `XEN_UNCOMPRESSED` works around needs kernel 7.2.7 or newer, so on 7.0 the switch
 has nothing to do: #1's control run with `none` gave the same numbers within noise. The crash below is a 7.3.7 problem.
 
@@ -104,8 +104,8 @@ and names `ONEAPI_LIB`.
 **Ubuntu 24.04 hosts.** Intel's oneAPI 2026.2+ apt packages require `glibc 2.43` (Ubuntu 26.04; Ubuntu 24.04 ships
 `glibc 2.39`). On Ubuntu 24.04 with a Linux 7.0+ kernel (`xe` driver), use the **Docker image** (`docker/Dockerfile`,
 `compose.yaml`, or `scripts/docker.sh`), which runs Ubuntu 26.04 and oneAPI inside the container over the host's
-kernel and `/dev/dri` without touching host oneAPI (see [README: Deployment & Execution (Docker)](../README.md#-deployment--execution)). Testers have also
-run natively on Ubuntu 24.04.5 with kernel 7.0 (see [README Replications](../README.md#replications)), but that native
+kernel and `/dev/dri` without touching host oneAPI (see [README: Deployment & Execution (Docker)](../README.md#quick-start)). Testers have also
+run natively on Ubuntu 24.04.5 with kernel 7.0 (see [README Replications](upstream-reference.md#replications)), but that native
 24.04 path is **reported working only — exact oneAPI install details are unknown and not verified by us**.
 
 ### 2. The 26.44 GPU runtime (no sudo)
@@ -787,7 +787,7 @@ Quality and stability:
   trip to int8-v4 KV, off by default, not measured yet.
 - **Tests:** a few bit-exact GPU checks at Qwen4 sizes fail in the `moe` and `gdn` gates while their error-bound
   checks pass; one upstream-size `gdn` test hit a device loss on our cards (serving never did).
-- **Not tested by us:** other hosts and CPUs, Arc Pro B60 / B65, the Docker image, more than 16 slots. (Independent testers have replicated on 1x and 2x B60, 1x and 2x B65, Ubuntu 24.04.5, Proxmox VM, and the Docker image; see [README Replications](../README.md#replications).)
+- **Not tested by us:** other hosts and CPUs, Arc Pro B60 / B65, the Docker image, more than 16 slots. (Independent testers have replicated on 1x and 2x B60, 1x and 2x B65, Ubuntu 24.04.5, Proxmox VM, and the Docker image; see [README Replications](upstream-reference.md#replications).)
 
 ## Credit and licence
 

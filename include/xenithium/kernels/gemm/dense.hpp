@@ -86,6 +86,11 @@ sycl::event dense_gemm_m4(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *x, 
 // bits do not depend on the shape, and the k split depends only on (n, k). 33-64 rows = one 64-row launch or two
 // launches (rows 0-31, then the rest); x and y then hold 64 rows.
 sycl::event dense_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit = 0);
+
+// Fused dense_gemm + NemoChonk clipped squared-ReLU -> bf16 epilogue (rows 1..8, bf16/i8 weights).
+// Computes bf16((16 * tanh(max(v, 0) / 16))^2) in registers, eliminating the fp32 intermediate DRAM round-trip.
+sycl::event dense_gemm_sqrelu_bf16(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x,
+                                   const DenseWeights &w, sycl::ext::oneapi::bfloat16 *y, int ksplit = 0);
 // Up to 1024 rows on an in-order queue. Uses a grid of 64-row tiles for
 // aligned bf16/i8 and falls back to sequential step kernels for other shapes.
 sycl::event dense_prompt_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit = 0);

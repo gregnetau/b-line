@@ -120,6 +120,7 @@ class StepModelAdapter final : public core::StepModel {
   void set_depth(int d) { depth_ = std::clamp(d, 1, m_.has_dflash() ? m_.dflash()->max_depth() : kDepth); }
   // Rows one sequence's verify may carry (the model's segment limit).
   int seg_rows_max() const override { return m_.seg_rows_max(); }
+  int lookup_seg_rows_max() const override { return m_.lookup_seg_rows_max(); }
   int depth() const { return depth_; }
   int depth_ = kDepth;
   // A speculative step's relative cost for the adaptive depth (BatchConfig::adaptive_depth): the verify of n x rows
@@ -213,6 +214,13 @@ class StepModelAdapter final : public core::StepModel {
   // DFlash draft trees (ModelOptions::dflash_tree; the QSA / PLE / GDN tree rows verify them at any context: the
   // selection runs per row)
   std::vector<int> draft_parents(int slot) const override { return m_.draft_parents(slot); }
+  bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override {
+    if (!m_.drafts_trees() || !m_.dflash() || slots.empty() || slots.size() != rows.size()) return false;
+    if (!m_.dflash()->drafts_trees_at(static_cast<int>(slots.size()))) return false;
+    for (int r : rows)
+      if (r < 1 || r > kernels::kGdnMaxRows) return false;
+    return true;
+  }
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
@@ -221,6 +229,9 @@ class StepModelAdapter final : public core::StepModel {
   void step(const std::vector<int> &slots, const int32_t *tokens) override;
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
+  bool device_sample() const override { return m_.device_sample(); }
+  bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override { return m_.sample_gpu(rows, reqs, out); }
+  bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override { return m_.prefill_sample_gpu(last_, req, out); }
   int cand_tiles() const override { return HeadCands::max_tiles(); }
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override {
     const int n = m_.take_fetched_cands(rows, T, ids, vals);  // XEN_VERIFY_FETCH: queued behind the verify

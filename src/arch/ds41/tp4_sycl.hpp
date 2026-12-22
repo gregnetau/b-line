@@ -20,7 +20,9 @@
 #include <string>
 #include <vector>
 
+#include <level_zero/ze_api.h>
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include "tp4_dense.hpp"
 #include "peer_flags.hpp"
@@ -96,6 +98,14 @@ class Exchange {
       if (v < 16 || v > 4096 || v % 16) throw std::runtime_error("XEN_DS41_MOE_XCHG_THREADS must be 16..4096 and a multiple of 16");
       moe_threads_ = static_cast<size_t>(v);
     }
+    auto env_default_on = [](const char *name) {
+      const char *e = std::getenv(name);
+      if (!e || !*e) return true;
+      return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0;
+    };
+    // v1.4.5 Wave-3: WIRE_I8 (INT8-g32 decode mailbox, XEN_DS41_WIRE_I8=0 disables) and Level-Zero BCS 3-stage prefill AllGather (XEN_DS41_BCS_PREFILL=0 disables).
+    wire_i8_ = env_default_on("XEN_DS41_WIRE_I8");
+    const bool want_bcs = env_default_on("XEN_DS41_BCS_PREFILL");
     bcast_check_ = std::getenv("XEN_DS41_TP4_BCAST_CHECK") != nullptr;  // c785
     sync_ = std::getenv("XEN_DS41_TP4_SYNC") != nullptr;        // c751: wait for each collective on its own queue and throw with its description (slow; diagnosis only)
     // c726: every region holds the padded rows of one sender (rows padded to 128-byte chunks) plus a marker chunk
@@ -120,9 +130,57 @@ class Exchange {
     // spin limit: spin_s seconds of the device clock (rdtsc ticks per second measured with a spinning kernel)
     const double rate = px::rdtsc_rate(*cards_[0].q);
     wait_cycles_ = static_cast<uint64_t>(rate * spin_s);
-    std::printf("tp4: peer exchange over Fabric mailboxes (Qwen protocol: data word = flag), %d rows per call at most%s, %.2f MiB per card, spin limit %.1f s = %llu device ticks (%.1f MHz), take threads %zu, moe xchg %d (threads %zu)\n", peer_rows_,
+    // v1.4.5 Wave-3: Level-Zero BCS 3-stage pipelined prefill AllGather across 4 same-RC cards.
+    if (want_bcs && fab.size() >= 4) {
+      bcs_cap_bytes_ = std::max<size_t>(size_t{4} << 20, std::min<size_t>(region_bytes_, size_t{8} << 20));
+      bcs_cap_bytes_ = (bcs_cap_bytes_ + 255u) & ~size_t{255};
+      bool ok = true;
+      for (int r = 0; r < 4 && ok; ++r) {
+        ze_device_handle_t zdev = fab.ze_device(static_cast<size_t>(r));
+        ze_command_queue_desc_t qd{};
+        qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        qd.ordinal = fab.copy(static_cast<size_t>(r)).ordinal();
+        qd.index = 0;
+        qd.flags = 0;
+        qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+        if (zeCommandListCreateImmediate(fab.ze_context(), zdev, &qd, &bcs_list_[r]) != ZE_RESULT_SUCCESS) {
+          ok = false;
+          break;
+        }
+        ze_event_pool_desc_t epd{};
+        epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+        epd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+        epd.count = static_cast<uint32_t>(2 * kBcsMaxLanes * 4);
+        if (zeEventPoolCreate(fab.ze_context(), &epd, 1, &zdev, &bcs_epool_[r]) != ZE_RESULT_SUCCESS) {
+          ok = false;
+          break;
+        }
+        for (int pr = 0; pr < 2 && ok; ++pr) {
+          bcs_send_[r][pr] = static_cast<uint8_t *>(fab.alloc(static_cast<size_t>(r), bcs_cap_bytes_));
+          for (int s = 0; s < 4; ++s)
+            bcs_recv_[r][pr][s] = (s == r) ? nullptr : static_cast<uint8_t *>(fab.alloc_stage(static_cast<size_t>(r), bcs_cap_bytes_));
+          for (int t = 0; t < kBcsMaxLanes && ok; ++t) {
+            for (int p = 0; p < 4 && ok; ++p) {
+              ze_event_desc_t ed{};
+              ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+              ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+              ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+              ed.index = static_cast<uint32_t>((pr * kBcsMaxLanes + t) * 4 + p);
+              if (zeEventCreate(bcs_epool_[r], &ed, &bcs_ev_[r][pr][t][p]) != ZE_RESULT_SUCCESS) ok = false;
+            }
+          }
+        }
+      }
+      if (ok) {
+        bulk_bcs_on_ = true;
+      } else {
+        destroy_bcs();
+      }
+    }
+    std::printf("tp4: peer exchange over Fabric mailboxes (Qwen protocol: data word = flag), %d rows per call at most%s, %.2f MiB per card, spin limit %.1f s = %llu device ticks (%.1f MHz), take threads %zu, moe xchg %d (threads %zu), wire_i8 %d, bcs_prefill %d\n", peer_rows_,
                 peer_big_ ? (" (prompt chunks up to " + std::to_string(big_rows_) + " rows too: c765 big mode, region-bound only)").c_str() : "", static_cast<double>(total) / 1048576.0, spin_s,
-                static_cast<unsigned long long>(wait_cycles_), rate / 1e6, take_threads_, moe_xchg_, moe_threads_);
+                static_cast<unsigned long long>(wait_cycles_), rate / 1e6, take_threads_, moe_xchg_, moe_threads_, wire_i8_ ? 1 : 0, bulk_bcs_on_ ? 1 : 0);
   }
   // c787 (probe only): change the exchange configuration between phases, from ONE thread while no rank is inside a collective (all ranks parked at a barrier)
   void set_xchg_cfg(int moe_mode, size_t moe_threads, size_t take_threads) {
@@ -133,10 +191,41 @@ class Exchange {
   bool peer_on() const { return fab_ != nullptr; }
   int xchg_all() const { return xchg_all_; }  // c814: callers pass fast = (xchg_all() >= 1) and w16 = (xchg_all() >= 2 && the rows are exact in bf16)
   bool moe_wire16() const { return moe_xchg_ >= 2; }  // every MoE segment (4-byte elements, even slice) then travels as bf16; the caller checks its slices are even  // c787b: the caller then fp8-round-trips its activation SLICES before the gather (blocks of 32 never straddle a slice) and skips the post-gather round trip
+  void destroy_bcs() {
+    for (int r = 0; r < 4; ++r) {
+      if (bcs_list_[r]) zeCommandListHostSynchronize(bcs_list_[r], UINT64_MAX);
+      for (int pr = 0; pr < 2; ++pr)
+        for (int t = 0; t < kBcsMaxLanes; ++t)
+          for (int p = 0; p < 4; ++p)
+            if (bcs_ev_[r][pr][t][p]) {
+              zeEventDestroy(bcs_ev_[r][pr][t][p]);
+              bcs_ev_[r][pr][t][p] = nullptr;
+            }
+      if (bcs_epool_[r]) {
+        zeEventPoolDestroy(bcs_epool_[r]);
+        bcs_epool_[r] = nullptr;
+      }
+      if (bcs_list_[r]) {
+        zeCommandListDestroy(bcs_list_[r]);
+        bcs_list_[r] = nullptr;
+      }
+      if (fab_) {
+        for (int pr = 0; pr < 2; ++pr) {
+          if (bcs_send_[r][pr]) { fab_->release(bcs_send_[r][pr]); bcs_send_[r][pr] = nullptr; }
+          for (int s = 0; s < 4; ++s)
+            if (bcs_recv_[r][pr][s]) { fab_->release(bcs_recv_[r][pr][s]); bcs_recv_[r][pr][s] = nullptr; }
+        }
+      }
+    }
+    bulk_bcs_on_ = false;
+  }
+  bool wire_i8() const { return wire_i8_; }
+  bool bcs_prefill_on() const { return bulk_bcs_on_; }
   ~Exchange() {
     if (fab_) {
       for (auto &c : cards_)
         if (c.q) try { c.q->wait(); } catch (...) {}
+      destroy_bcs();
       for (size_t r = 0; r < mb_.size(); ++r) {
         fab_->release(mb_[r]);
         sycl::free(status_[r], *cards_[r].q);
@@ -228,6 +317,14 @@ class Exchange {
     const size_t slice_bytes = static_cast<size_t>(rows) * static_cast<size_t>(slice_elems) * static_cast<size_t>(elem_bytes);
     const size_t full_bytes = static_cast<size_t>(rows) * static_cast<size_t>(full_elems) * static_cast<size_t>(elem_bytes);
     layout_.check(slice_bytes, full_bytes);
+    const bool bcs_i8 = wire_i8_ && elem_bytes == 4 && (slice_elems % 32) == 0 && (w16 || (moe && moe_xchg_ >= 2));
+    const size_t bcs_need = bcs_i8 ? static_cast<size_t>(rows) * px::bcs_i8_row_bytes(slice_elems) : slice_bytes;
+    const int bcs_min_rows = peer_big_ ? 512 : 32;
+    if (bulk_bcs_on_ && !capture_[static_cast<size_t>(rank)] && rows >= bcs_min_rows && (slice_elems * elem_bytes) % 4 == 0 &&
+        bcs_need >= 65536 && bcs_need <= bcs_cap_bytes_ && src_dev != nullptr) {
+      bcs_gather_rows(rank, src_dev, (dst_mask & (1u << rank)) ? dst_dev : nullptr, rows, slice_elems, elem_bytes, bcs_i8);
+      return;
+    }
     if (peer_ok(rows, slice_bytes, full_bytes)) {
       peer_gather_rows(rank, src_dev, dst_dev, rows, slice_elems, elem_bytes, dst_mask, moe, fast, w16);
       return;
@@ -357,7 +454,8 @@ class Exchange {
     for (int i = 0; i < nseg && ok; ++i) {
       const int64_t sb = segs[i].slice_elems * segs[i].elem_bytes;
       ok = sb % 4 == 0 && segs[i].rows > 0 && (peer_big_ || segs[i].rows <= peer_rows_);  // c751: same row limit as gather_rows; c765 big mode: only the region bound below
-      words += static_cast<int64_t>(segs[i].rows) * pad32(seg_w16(segs[i], moe) ? sb / 8 : sb / 4);
+      const int wm = seg_wire_mode(segs[i], moe);
+      words += static_cast<int64_t>(segs[i].rows) * pad32(wm == 2 ? px::wire_i8_words(segs[i].slice_elems) : wm == 1 ? sb / 8 : sb / 4);
     }
     if (ok && static_cast<size_t>(words) * 4 <= region_bytes_) {
       // c750: the peer-vs-host choice above uses the shapes only (identical on every rank); a null source here is a caller bug and throws loudly on this rank (the other ranks' bounded spin then reports the timeout instead of a mixed peer / host hang)
@@ -369,7 +467,7 @@ class Exchange {
     for (int i = 0; i < nseg; ++i)
       if (!segs[i].dst) throw std::invalid_argument("tp4::Exchange::gather_multi: the host-staged path needs a destination for every segment");
     for (int i = 0; i < nseg; ++i)
-      gather_rows(rank, segs[i].src, segs[i].dst, segs[i].rows, segs[i].slice_elems, segs[i].slice_elems * ranks_, segs[i].elem_bytes);
+      gather_rows(rank, segs[i].src, segs[i].dst, segs[i].rows, segs[i].slice_elems, segs[i].slice_elems * ranks_, segs[i].elem_bytes, 0xffffffffu, moe, fast, segs[i].w16);
     return false;
   }
   // fp32 all-reduce of a [n] partial (every rank holds its own): out = (p0 + p1) + (p2 + p3), identical bits on every rank. One collective on the peer path;
@@ -436,15 +534,90 @@ class Exchange {
     peer_gather_segs(rank, &sg, 1, moe, fast);
   }
   // c726: up to 4 gathers in ONE collective (one send kernel, one take kernel): the segments go back to back in the sender's region.
-  bool seg_w16(const GatherSeg &sg, bool moe) const {  // c787b MoE rule, or c814 caller-marked exact segment
-    if (sg.elem_bytes != 4 || sg.slice_elems % 2 != 0) return false;
-    return (moe && moe_xchg_ >= 2) || (sg.w16 && xchg_all_ >= 2);
+  int seg_wire_mode(const GatherSeg &sg, bool moe) const {  // 2 = WIRE_I8 (INT8-g32), 1 = BF16 pairs, 0 = raw 32-bit
+    if (sg.elem_bytes != 4 || sg.slice_elems % 2 != 0) return 0;
+    const bool allow = (moe && moe_xchg_ >= 2) || (sg.w16 && xchg_all_ >= 2);
+    if (!allow) return 0;
+    if (wire_i8_ && (sg.slice_elems % 32) == 0) return 2;
+    return 1;
+  }
+  bool seg_w16(const GatherSeg &sg, bool moe) const { return seg_wire_mode(sg, moe) >= 1; }
+  void bcs_gather_rows(int rank, const void *src_dev, void *dst_dev, int rows, int64_t slice_elems, int elem_bytes, bool use_i8) {
+    if (rank == 0) n_gather_.fetch_add(1, std::memory_order_relaxed);
+    if (aborted_) throw std::runtime_error("tp4::Exchange: collective aborted after a rank failed");
+    sycl::queue &q = *cards_[static_cast<size_t>(rank)].q;
+    const uint32_t use = bcs_use_[static_cast<size_t>(rank)]++;
+    const int par = static_cast<int>(use & 1u);
+    const int ring = static_cast<int>(use % static_cast<uint32_t>(kBcsEvRing));
+    const int L = (rows >= 128) ? 3 : 1;
+    // Wait for our own Stage-3 consumption of this parity before peers can overwrite bcs_recv_[rank][par].
+    if (bcs_s3_has_[rank][par]) {
+      bcs_s3_ev_[rank][par].wait();
+      bcs_s3_has_[rank][par] = false;
+    }
+    for (int t = 0; t < L; ++t)
+      for (int p = 0; p < 4; ++p)
+        if (p != rank) zeEventHostReset(bcs_ev_[rank][par][t][p]);
+    barrier(rank);
+    const size_t row_b = use_i8 ? px::bcs_i8_row_bytes(slice_elems) : static_cast<size_t>(slice_elems * elem_bytes);
+    const int64_t sw = slice_elems * elem_bytes / 4;
+    for (int t = 0; t < L; ++t) {
+      const int r0 = (rows * t) / L;
+      const int rm = (rows * (t + 1)) / L - r0;
+      if (rm <= 0) continue;
+      const size_t off = static_cast<size_t>(r0) * row_b;
+      const size_t bytes = static_cast<size_t>(rm) * row_b;
+      if (use >= static_cast<uint32_t>(kBcsEvRing)) bcs_q_ev_[rank][ring][t].wait();
+      sycl::event eq;
+      if (use_i8) {
+        eq = px::bcs_quant_i8(q, static_cast<const float *>(src_dev) + static_cast<int64_t>(r0) * slice_elems, rm, slice_elems,
+                              bcs_send_[rank][par] + off);
+      } else {
+        eq = q.memcpy(bcs_send_[rank][par] + off, static_cast<const uint8_t *>(src_dev) + off, bytes);
+      }
+      bcs_q_ev_[rank][ring][t] = eq;
+      ze_event_handle_t ev_q = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(eq);
+      for (int p = 0; p < 4; ++p) {
+        if (p == rank) continue;
+        zeCommandListAppendMemoryCopy(bcs_list_[rank], bcs_recv_[p][par][rank] + off, bcs_send_[rank][par] + off, bytes,
+                                      bcs_ev_[rank][par][t][p], 1, &ev_q);
+      }
+    }
+    barrier(rank);  // All 4 ranks have submitted Stage-2 BCS peer copies.
+    sycl::event last_s3;
+    bool has_s3 = false;
+    for (int t = 0; t < L; ++t) {
+      const int r0 = (rows * t) / L;
+      const int rm = (rows * (t + 1)) / L - r0;
+      if (rm <= 0) continue;
+      for (int p = 0; p < 4; ++p)
+        if (p != rank) zeEventHostSynchronize(bcs_ev_[p][par][t][rank], UINT64_MAX);
+      if (dst_dev) {
+        const size_t off = static_cast<size_t>(r0) * row_b;
+        if (use_i8) {
+          px::Ptr4<const uint8_t> blobs;
+          for (int s = 0; s < 4; ++s) blobs.p[s] = (s == rank) ? (bcs_send_[rank][par] + off) : (bcs_recv_[rank][par][s] + off);
+          last_s3 = px::bcs_deq_gather_i8(q, blobs, rank, rm, slice_elems, static_cast<float *>(dst_dev) + static_cast<int64_t>(r0) * 4 * slice_elems);
+        } else {
+          px::Ptr4<const uint32_t> blobs;
+          for (int s = 0; s < 4; ++s)
+            blobs.p[s] = reinterpret_cast<const uint32_t *>((s == rank) ? (bcs_send_[rank][par] + off) : (bcs_recv_[rank][par][s] + off));
+          last_s3 = px::bcs_assemble_raw(q, blobs, rank, rm, sw, static_cast<uint32_t *>(dst_dev) + static_cast<int64_t>(r0) * 4 * sw);
+        }
+        has_s3 = true;
+      }
+    }
+    if (has_s3) {
+      bcs_s3_ev_[rank][par] = last_s3;
+      bcs_s3_has_[rank][par] = true;
+    }
+    barrier(rank);  // All 4 ranks finished synchronizing on bcs_ev_[*][par] before next reuse.
   }
   void peer_gather_segs(int rank, const GatherSeg *segs, int nseg, bool moe = false, bool fast = false) {
+    if (rank == 0) n_gather_.fetch_add(1, std::memory_order_relaxed);
     if (aborted_) throw std::runtime_error("tp4::Exchange: collective aborted after a rank failed");
     sycl::queue &q = *cards_[static_cast<size_t>(rank)].q;
     const uint32_t want = ++seq_[static_cast<size_t>(rank)], par = want & 1u;
-    if (rank == 0) n_gather_.fetch_add(1, std::memory_order_relaxed);
     if (peer_probe_ == 1) return;
     px::GSegs g;
     g.n = nseg;
@@ -453,8 +626,9 @@ class Exchange {
       px::GSeg &s = g.s[i];
       s.src = static_cast<const uint32_t *>(segs[i].src);
       s.dst = static_cast<uint32_t *>(segs[i].dst);
-      s.w16 = seg_w16(segs[i], moe) ? 1 : 0;  // c787b / c814
-      s.sw = segs[i].slice_elems * segs[i].elem_bytes / (s.w16 ? 8 : 4);
+      s.w16 = seg_wire_mode(segs[i], moe);  // 2 = WIRE_I8, 1 = bf16, 0 = raw
+      s.orig_elems = static_cast<int32_t>(segs[i].slice_elems);
+      s.sw = s.w16 == 2 ? px::wire_i8_words(segs[i].slice_elems) : (segs[i].slice_elems * segs[i].elem_bytes / (s.w16 == 1 ? 8 : 4));
       s.pw = pad32(s.sw);
       s.cpr = static_cast<int32_t>(s.pw / px::kChunk);
       s.rows = segs[i].rows;
@@ -476,7 +650,9 @@ class Exchange {
     // take + assemble (spin on the own region, assemble the full rows, empty the slots). Ranks that receive nothing still take (that bounds the run-ahead).
     // c757: gathers carry the same +1 bias as the broadcasts (xm = 1, exact for every 32-bit word except 0xFFFFFFFE, which is flagged as an error by the sender). With xm = 0 a payload word 0xFFFFFFFF (an int32 -1,
     // or an all-ones float / bf16-pair NaN) equals the empty pattern and was silently remapped to the canonical NaN 0x7fc00000 (audit 9e49c31: possible cause of the open prompt-size wrong-data case).
-    if (((moe && moe_xchg_ >= 1) || (fast && xchg_all_ >= 1)) && peer_probe_ == 0) {  // c787: batched messages (same words, same regions, same parity)
+    bool any_wire_comp = false;
+    for (int i = 0; i < nseg; ++i) any_wire_comp |= g.s[i].w16 != 0;
+    if (((moe && moe_xchg_ >= 1) || (fast && xchg_all_ >= 1) || any_wire_comp) && peer_probe_ == 0) {  // c787: batched messages (same words, same regions, same parity)
       px::send_gather_fast(q, g, all_regions(par, rank), 1u, rw, err);
       px::take_gather_fast(q, g, region(rank, par, 0), stride_words(), ranks_, 1u, wait_cycles_, err, moe_threads_);
       if (sync_) finish(rank, "gather", want, what);
@@ -567,9 +743,14 @@ class Exchange {
     validate_segs(g, 0, true, "reduce");
     if (!out) throw std::runtime_error("tp4 peer reduce: null output");
     if (trace_) trace(rank, "reduce", want, ("n " + std::to_string(n) + " pw " + std::to_string(g.s[0].pw)).c_str());
-    px::send_gather(q, g, all_regions(par, rank), 0u, static_cast<int64_t>(region_bytes_ / 4), status_[static_cast<size_t>(rank)]);
-    if (peer_probe_ == 2) return;
-    px::take_reduce(q, region(rank, par, 0), stride_words(), out, n, g.s[0].pw, ranks_, 0.0f, wait_cycles_, status_[static_cast<size_t>(rank)], take_threads_);
+    if (wire_i8_ && (n % 32) == 0 && peer_probe_ == 0) {
+      px::send_reduce_i8(q, partial, n, all_regions(par, rank), static_cast<int64_t>(region_bytes_ / 4), status_[static_cast<size_t>(rank)]);
+      px::take_reduce_i8(q, region(rank, par, 0), stride_words(), out, n, ranks_, 0.0f, wait_cycles_, status_[static_cast<size_t>(rank)], take_threads_);
+    } else {
+      px::send_gather(q, g, all_regions(par, rank), 0u, static_cast<int64_t>(region_bytes_ / 4), status_[static_cast<size_t>(rank)]);
+      if (peer_probe_ == 2) return;
+      px::take_reduce(q, region(rank, par, 0), stride_words(), out, n, g.s[0].pw, ranks_, 0.0f, wait_cycles_, status_[static_cast<size_t>(rank)], take_threads_);
+    }
     if (sync_) finish(rank, "reduce", want, "n " + std::to_string(n));
   }
   void peer_embed(int rank, const int32_t *ids, int rows, int hidden, int vocab, const uint16_t *embed_dev, uint16_t *dst_dev) {
@@ -707,6 +888,21 @@ class Exchange {
   std::map<uint32_t, Dbg> dbg_;
   uint64_t stat_prev_[4] = {0, 0, 0, 0};
   std::vector<uint32_t> seq_;  // per rank, touched by that rank's thread only
+  // v1.4.5 Wave-3: WIRE_I8 (INT8-g32 decode mailbox) + Level-Zero BCS 3-stage prefill AllGather state.
+  static constexpr int kBcsMaxLanes = 4;
+  static constexpr int kBcsEvRing = 16;
+  bool wire_i8_ = false;
+  bool bulk_bcs_on_ = false;
+  size_t bcs_cap_bytes_ = 0;
+  uint32_t bcs_use_[4] = {0, 0, 0, 0};
+  ze_command_list_handle_t bcs_list_[4] = {};
+  ze_event_pool_handle_t bcs_epool_[4] = {};
+  ze_event_handle_t bcs_ev_[4][2][kBcsMaxLanes][4] = {};
+  uint8_t *bcs_send_[4][2] = {};
+  uint8_t *bcs_recv_[4][2][4] = {};
+  sycl::event bcs_q_ev_[4][kBcsEvRing][kBcsMaxLanes] = {};
+  sycl::event bcs_s3_ev_[4][2] = {};
+  bool bcs_s3_has_[4][2] = {};
 };
 
 }  // namespace xenithium::tp4

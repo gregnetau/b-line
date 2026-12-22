@@ -97,61 +97,10 @@ sycl::event reduce(sycl::queue &q, int rows, int n, const float *part, PairWire 
 // is exact in fp32 (7 + 8 mantissa bits), so both cards add the same two values: the same bits on both. An item's slot
 // (COLS words of the fp32 layout) holds its COLS / 4 code words, then its COLS / kI8Group scale words: 72 bytes per 64
 // columns against the bf16 wire's 128. COLS by the rows (pair_cols_i8).
-constexpr int kI8Group = 32;
 template <int COLS>
 inline esimd::simd<float, COLS> exchange_i8(esimd::simd<float, COLS> acc, uint32_t *peer_slot, uint32_t *slot,
                                             uint64_t wait_cycles, uint32_t *error, uint32_t spin_backoff = 0) SYCL_ESIMD_FUNCTION {
-  constexpr int G = kI8Group, NG = COLS / G, CW = COLS / 4, P = CW < 128 ? CW : 128;
-  esimd::simd<uint32_t, CW> mine;
-  esimd::simd<float, NG> scales;
-  esimd::simd<float, COLS> own;
-#pragma unroll
-  for (int b = 0; b < NG; ++b) {
-    const esimd::simd<float, G> v = acc.template select<G, 1>(b * G);
-    const esimd::simd<float, 8> s8(esimd::hmax<float>(esimd::abs(v)) * (1.f / 127.f));
-    const esimd::simd<bf16, 8> sb = s8;
-    const esimd::simd<float, 8> sf = sb;
-    const float sc = sf[0] > 0.f ? static_cast<float>(sf[0]) : 1.f;  // (an all-zero group: codes 0)
-    esimd::simd<float, G> c = esimd::rnde<float, G>(v * (1.f / sc));
-    c = esimd::min<float, G>(esimd::max<float, G>(c, esimd::simd<float, G>(-127.f)), esimd::simd<float, G>(127.f));
-    own.template select<G, 1>(b * G) = c * sc;
-    esimd::simd<uint8_t, G> cb = esimd::convert<uint8_t>(esimd::convert<int>(c) + 127);
-    mine.template select<G / 4, 1>(b * (G / 4)) = cb.template bit_cast_view<uint32_t>().read();
-    scales[b] = sc;
-  }
-  esimd::simd<uint32_t, NG> sw = scales.template bit_cast_view<uint32_t>().read();
-  esimd::simd<uint32_t, CW> got;
-  esimd::simd<uint32_t, NG> gsw;
-  if constexpr (COLS == 64) {
-    // Pack 16 code words + 2 scale words into ONE 128-byte (32-word) cache-line LSC transaction -> halves PCIe polls!
-    esimd::simd<uint32_t, 32> pkt(0u);
-    pkt.template select<16, 1>(0) = mine;
-    pkt.template select<2, 1>(16) = sw;
-    mail::mail_send<32>(peer_slot, pkt, kPairMailEmpty, mail::kNanWord);
-    esimd::simd<uint32_t, 32> gpkt = mail::mail_take<32>(slot, kPairMailEmpty, wait_cycles, error, mail::kNanWord, spin_backoff);
-    got = gpkt.template select<16, 1>(0);
-    gsw = gpkt.template select<2, 1>(16);
-  } else {
-#pragma unroll
-    for (int p = 0; p < CW / P; ++p)
-      mail::mail_send<P>(peer_slot + p * P, esimd::simd<uint32_t, P>(mine.template select<P, 1>(p * P)), kPairMailEmpty, mail::kNanWord);
-    mail::mail_send<NG>(peer_slot + CW, sw, kPairMailEmpty, mail::kNanWord);
-#pragma unroll
-    for (int p = 0; p < CW / P; ++p)
-      got.template select<P, 1>(p * P) = mail::mail_take<P>(slot + p * P, kPairMailEmpty, wait_cycles, error, mail::kNanWord, spin_backoff);
-    gsw = mail::mail_take<NG>(slot + CW, kPairMailEmpty, wait_cycles, error, mail::kNanWord, spin_backoff);
-  }
-  const esimd::simd<float, NG> gs = gsw.template bit_cast_view<float>().read();
-  esimd::simd<float, COLS> out;
-#pragma unroll
-  for (int b = 0; b < NG; ++b) {
-    esimd::simd<uint32_t, G / 4> cw = got.template select<G / 4, 1>(b * (G / 4));
-    const esimd::simd<uint8_t, G> cb = cw.template bit_cast_view<uint8_t>().read();
-    const esimd::simd<float, G> c = esimd::convert<float>(esimd::convert<int>(cb) - 127);
-    const float sc = gs[b];
-    out.template select<G, 1>(b * G) = esimd::simd<float, G>(own.template select<G, 1>(b * G)) + c * sc;
-  }
-  return out;
+  return mail::exchange_i8<COLS>(acc, peer_slot, slot, kPairMailEmpty, wait_cycles, error, spin_backoff);
 }
 
 template <int COLS>

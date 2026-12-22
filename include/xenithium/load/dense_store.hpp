@@ -64,6 +64,7 @@ struct DenseStoreStats {
 class DenseStore {
  public:
   explicit DenseStore(Fabric &fabric);
+  Fabric &fabric() const { return fab_; }
   DenseStore(const DenseStore &) = delete;
   DenseStore &operator=(const DenseStore &) = delete;
   ~DenseStore();

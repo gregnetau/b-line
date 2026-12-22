@@ -24,7 +24,10 @@ struct DFlashParams {
   int depth = 0;
   int dense_bytes = 1;
   double cut = 0.02;
+  bool cut_explicit = false;
   int defer = 64;
+  int tree = 0;
+  int tree_wide = 0;
   std::string tree_noise = "auto";
 };
 class Model final : public core::StepModel {
@@ -35,7 +38,8 @@ class Model final : public core::StepModel {
 public:
   Model(const std::string &dir, int context, int snapshots = 0, bool graphs = false, const std::string &mtp = {},
         int depth = 0, arch::nemochonk::KvMode kv = arch::nemochonk::KvMode::fp16, int chunk = 0, int slots = 1,
-        bool copy_lookup = false, int tp = 2, const DFlashParams &dflash = {});
+        bool copy_lookup = false, int tp = 2, const DFlashParams &dflash = {}, double vram_reserve_gib = 0.5,
+        double card0_later_gib = 0.0);
   // Backward-compatible overload for existing tests / tools passing bool v4 (+ optional tp).
   Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth, bool v4,
         int chunk = 0, int tp = 2)
@@ -94,6 +98,8 @@ public:
   void capture_take(int rows, std::vector<uint16_t> &taps, std::vector<uint16_t> &head_input,
                     std::vector<int32_t> *picks = nullptr, std::vector<float> *top1_logp = nullptr);
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
+  bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;
+  std::vector<int> draft_parents(int slot) const override;
   void verify(const std::vector<SpecSeg> &segments) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &accepted) override;
   int prefill_chunk() const override;

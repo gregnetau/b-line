@@ -52,15 +52,47 @@ inline void validate_serve_options(const serve::Options &o, bool allow_dflash = 
     throw serve::OptionError("NemoChonk has fixed per-slot KV caches of --context * --slots tokens");
 }
 
+// NemoChonk-only MoE-optimal DBlaze-2 defaults (TP<=2: tree=7, wide=5, cut=0.08; TP4: tree=7, wide=7, cut=0.25)
+// when the user omits --drafter-tree-wide / --drafter-cut, avoiding the 512-expert wide=15/cut=0.02
+// verify cliff while keeping Muse/Qwen35 global options untouched and honoring every explicit CLI/env override.
+inline int resolve_dflash_tree(const serve::Options &o) {
+  constexpr int kMaxDraftDepth = kGpuSampleMaxRows - 1;
+  if (o.drafter_depth > 0 && !o.drafter_tree_explicit)
+    return 0;
+  return std::clamp(o.drafter_tree, 0, kMaxDraftDepth);
+}
+
+inline int resolve_dflash_tree_wide(const serve::Options &o) {
+  constexpr int kMaxDraftDepth = kGpuSampleMaxRows - 1;
+  const int tree = resolve_dflash_tree(o);
+  if (!o.drafter_tree_wide_explicit && o.drafter_depth <= 0 && tree > 0)
+    return o.tp >= 4 ? 7 : 5;
+  return std::clamp(o.drafter_tree_wide, 1, kMaxDraftDepth);
+}
+
+inline double resolve_dflash_cut(const serve::Options &o) {
+  if (!o.drafter_cut_explicit && o.drafter_depth <= 0 && resolve_dflash_tree(o) > 0)
+    return o.tp >= 4 ? 0.25 : 0.08;
+  return std::clamp(o.drafter_cut, 0.0, 1.0);
+}
+
 // Resolve DBlaze-2 draft depth from --drafter-depth / --drafter-tree-wide, clamped to [1, kGpuSampleMaxRows - 1]
 // so 1 + depth <= 16 fits both the 16-row on-device GDP verify tape and 16-row GPU sampler with zero CPU fallback.
 inline int resolve_dflash_depth(const serve::Options &o) {
   constexpr int kMaxDraftDepth = kGpuSampleMaxRows - 1; // 15 drafts -> 16 verify rows
   if (o.drafter_depth > 0)
     return std::min(o.drafter_depth, kMaxDraftDepth);
+  if (resolve_dflash_tree(o) > 0)
+    return resolve_dflash_tree_wide(o);
   if (o.drafter_tree_wide > 0)
     return std::min(o.drafter_tree_wide, kMaxDraftDepth);
   return kMaxDraftDepth;
+}
+
+// Resolve DBlaze-2 / DFlash-2 drafter dense_bytes from --drafter-int4 (matching Muse & Qwen35):
+// 4 = on-load INT4 g128 RTN for q/o/gate|up/down; 1 = INT8 per-row.
+inline int resolve_dflash_dense_bytes(const serve::Options &o) {
+  return o.drafter_int4 != 0 ? 4 : 1;
 }
 
 } // namespace xenithium::arch::nemochonk

@@ -29,7 +29,7 @@ static float bf16_to_f32_host(uint16_t b) {
 }
 
 static int run_flag_mode(int argc, char **argv) {
-  std::string model_dir, capture_dir, jobs_path, drafter_dir;
+  std::string model_dir, capture_dir, jobs_path, drafter_dir, bench_prefill_csv, dump_logits_path;
   std::string kv_str = "int8-v4";
   int tp = 2, ctx = 16384, capture_align = 0, drafter_depth = 0, graphs = 1, bench_verify = 0;
   double drafter_cut = 0.0;
@@ -51,6 +51,8 @@ static int run_flag_mode(int argc, char **argv) {
     else if (a == "--graphs") graphs = std::stoi(need("--graphs"));
     else if (a == "--capture-align") capture_align = std::stoi(need("--capture-align"));
     else if (a == "--bench-verify") bench_verify = 1;
+    else if (a == "--bench-prefill") bench_prefill_csv = need("--bench-prefill");
+    else if (a == "--dump-logits") dump_logits_path = need("--dump-logits");
     else throw std::invalid_argument("unknown flag: " + a);
   }
   if (model_dir.empty()) throw std::invalid_argument("--model is required");
@@ -70,6 +72,44 @@ static int run_flag_mode(int argc, char **argv) {
   xenithium::nemochonk::Model native(model_dir, ctx, 0, graphs != 0, "", 0, kv_mode, 0, 1, false, tp, dp);
   printf("loaded model in %.2fs (tp=%d kv=%s ctx=%d dflash=%d depth=%d)\n",
          now() - t_load0, tp, kv_str.c_str(), ctx, native.has_dflash() ? 1 : 0, native.draft_depth(1));
+
+  if (!bench_prefill_csv.empty()) {
+    // Warmup 256 tokens so JIT/AOT pipelines and caches are hot
+    std::vector<int32_t> warm(256);
+    for (int i = 0; i < 256; ++i) warm[static_cast<size_t>(i)] = 100 + (i * 37) % 30000;
+    native.begin(0);
+    native.prefill(0, warm.data(), 256, -1);
+    (void)native.prefill_pick();
+
+    std::stringstream ss(bench_prefill_csv);
+    std::string tok;
+    bool dumped = false;
+    while (std::getline(ss, tok, ',')) {
+      if (tok.empty()) continue;
+      const int L = std::stoi(tok);
+      if (L <= 0) throw std::invalid_argument("--bench-prefill length must be > 0");
+      std::vector<int32_t> ids(static_cast<size_t>(L));
+      for (int i = 0; i < L; ++i) ids[static_cast<size_t>(i)] = 1000 + (i * 131 + 17) % 50000;
+      native.begin(0);
+      const double t0 = now();
+      native.prefill(0, ids.data(), L, -1);
+      const double t_pf = now() - t0;
+      const int32_t pick = native.prefill_pick();
+      const double t_all = now() - t0;
+      printf("BENCH_PREFILL L=%d prefill_ms=%.2f prefill_tok_s=%.2f total_ms=%.2f total_tok_s=%.2f pick=%d\n",
+             L, t_pf * 1e3, L / t_pf, t_all * 1e3, L / t_all, pick);
+      fflush(stdout);
+      if (!dump_logits_path.empty() && !dumped) {
+        std::vector<float> logits;
+        native.prefill_logits(logits);
+        std::ofstream lf(dump_logits_path, std::ios::binary);
+        lf.write(reinterpret_cast<const char *>(logits.data()), static_cast<std::streamsize>(logits.size() * sizeof(float)));
+        printf("DUMPED_LOGITS path=%s count=%zu pick=%d\n", dump_logits_path.c_str(), logits.size(), pick);
+        dumped = true;
+      }
+    }
+    return 0;
+  }
 
   if (!capture_dir.empty()) {
     if (jobs_path.empty()) throw std::invalid_argument("--capture-dir requires --jobs TSV");

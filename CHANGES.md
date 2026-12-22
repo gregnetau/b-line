@@ -18,6 +18,16 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## v1.4.5 — Cross-Architecture Speed Backport, Qwen4 `9,101 tok/s` Prefill & `300+ tok/s` `T=1.0` Decode, Multimodal Tool Images (`#59`, `#77`) & PR `#93` (22 Dec 2026)
+
+Backports our verified `v1.4.4` NemoChonk speed, sampler, interconnect, and long-context engineering across all 6 B-Line architectures (`qwen38`, `qwen35`, `muse`, `nemochonk`, `ds41`, `flint`), adds major new Qwen4 integer-XMX QSA prefill & ESIMD HC kernels, merges PR `#93` (`@glorysdj`), and closes Issues `#59` and `#77`:
+
+- **Qwen4 (`qwen38`):** Integer XMX `u8×s8` QSA prefill attention (`XEN_QSA_PF_XMX=3`), 2D-tiled 256-GRF QSA scorer (`XEN_QSA_PF_SCORE_XL=1`), tile-pruned selector (`2.85×` faster `128K` QSA attention), 256B-coalesced ESIMD `HC` mixers (`XEN_QWEN4_HC_ESIMD=1`), Level-Zero BCS 3-stage `INT8-g32` prefill AllReduce (`XEN_QWEN4_BCS_PREFILL=1`), `INT8-g32` decode wires (`XEN_QWEN4_WIRE_I8=1`), shared `TpGpuSampler`, L2 streaming policy (`DenseL2::stream` + iGPU guard), lossless `--copy-lookup 1`, and `verifies_trees()` fix. Verified on `2× B70` (`9,101 / 8,803 / 8,493 tok/s` `4K/32K/128K` prefill, `+32.6%–34.3%`; `DBlaze-FT` `300.7 tok/s` `T=1.0, p=0.95, top_k=20` & `285.6 tok/s` `T=1.0, p=0.95, top_k=0` `+67.3%` Copy OFF; Greedy `T=0.0` separate `334.4`, `10/10 LL10`; Code-Edit Greedy `--copy-lookup 1` `576.4 tok/s`, `3/3` bit-exact) and `1× B70` (`8,269 / 7,475 tok/s` `4K/128K`, `+46.0%`).
+- **NemoChonk (`nemochonk`):** Stacked Wave-3 `GDP_STATE_ESIMD=2` + fused `b.attn_kv` (`239.5 tok/s` `4× B70`, `181.4 tok/s` `2× B70` zero-flag `T=1.0, p=0.95, top_k=0` Copy OFF, `10/10 LL10`), preserving `2× B60` Mixed Pack IQ `cut=0.25` + `dsa_tile` safety (`<= 22.8 GiB/card`).
+- **Muse-Glimmer (`muse`):** Zero-flag `DBlaze-P8` defaults (`depth=15, draft_vocab=0`) + shared `TpGpuSampler` (`155.1 tok/s` `2× B70` `+37.5%`, `193.1 tok/s` `4× B70` `2.39×` vs Plain at `T=1.0, p=0.95, top_k=0` Copy OFF; `10/10 LL10`).
+- **Qwen3.5 (`qwen35`) & DeepSeek 4.1 (`ds41`):** Hybrid Half-Row Owner BCS `INT8-g32` prefill AllReduce + `INT8-g32` TP2 decode wire (`XEN_QWEN35_WIRE_I8=1`), lossless `--copy-lookup 1`, PR `#82` Tier-2 NVMe `--kv-spill-dir` (`-33.2%` replay TTFT), fail-fast Issue `#76` drafter validation, shared `TpGpuSampler`, and `ds41` `WIRE_I8` + BCS `INT8-g32` peer collectives verified on `4× B70` (`0` bit diffs).
+- **Multimodal Tool Images (`#59`, `#77`) & PR `#93`:** Fixed `src/text/chat/nemochonk.cpp` to honor `opt.images` on `role="tool"`, emit special `[IMG]` spans inside `[TOOL_RESULTS]...[/TOOL_RESULTS]`, preserve input order on media-bearing parallel tool batches, and reject `video_url` cleanly; verified live on `2× B70 --vision 1` for both NemoChonk (`#59`) and Muse (`#77`) with new CI host tests in `tests/test_chat.cpp`. Merged Intel contributor `@glorysdj`'s PR `#93` (`gdn: int8 qkvz projection stored as bf16 on the prompt path`).
+
 ## Muse-Glimmer-1.5-30B on Arc Pro B70: GPU preview (19 Dec 2026)
 
 The dense 30B model (`muse` arch) now runs on one Arc Pro B70 through the B-Line engine: W4 `ct_zp` g32 projections

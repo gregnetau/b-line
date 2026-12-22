@@ -13,6 +13,13 @@ add_custom_target(xenithium-build-rev
   VERBATIM)
 xenithium_tool(xenithium-server SOURCES server/main.cpp server/options.cpp ${XENITHIUM_BUILD_REV_CPP} LIBS xenithium_gpu_engine)
 add_dependencies(xenithium-server xenithium-build-rev)
+add_custom_command(TARGET xenithium-server POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E create_symlink
+    $<TARGET_FILE_NAME:xenithium-server>
+    $<TARGET_FILE_DIR:xenithium-server>/bline-server
+  COMMENT "Linking bline-server -> xenithium-server"
+  VERBATIM)
+add_custom_target(bline-server DEPENDS xenithium-server)
 
 # Checkpoint catalog, arch validation and the byte budget.
 # c220: DeepSeek-V4.1 arch module probe: host only (config, roles, shard headers, validate); never opens a card
@@ -76,6 +83,13 @@ xenithium_host(xenithium_bench)
 target_include_directories(xenithium_bench PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/bench)
 target_link_libraries(xenithium_bench PUBLIC xenithium_util Threads::Threads)
 xenithium_tool(xenithium-bench HOST SOURCES bench/main.cpp LIBS xenithium_bench)
+add_custom_command(TARGET xenithium-bench POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E create_symlink
+    $<TARGET_FILE_NAME:xenithium-bench>
+    $<TARGET_FILE_DIR:xenithium-bench>/bline-bench
+  COMMENT "Linking bline-bench -> xenithium-bench"
+  VERBATIM)
+add_custom_target(bline-bench DEPENDS xenithium-bench)
 
 # Downstream gate: GSM8K / HumanEval / needle against a running server.
 xenithium_tool(xenithium-evalrun HOST SOURCES evalrun/main.cpp LIBS xenithium_quant xenithium_util Threads::Threads)

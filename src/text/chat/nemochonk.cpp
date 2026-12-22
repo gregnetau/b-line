@@ -277,26 +277,62 @@ class NemoChat final : public ChatFormat {
           data(json::dump(call->args, json::Style::python));
         }
         token(kEos);
-        // v15 omits call IDs on the wire. Reorder parallel results by ID before stripping it.
-        std::unordered_map<std::string, std::string> results;
+        // v15 omits call IDs on the wire. Reorder parallel results by ID before stripping it,
+        // unless any result in the batch carries media (in which case preserve input order so [IMG]
+        // tokens stay aligned with server.cpp's input-order image extraction, matching template_qwen4).
+        struct ToolResultEntry {
+          std::string id;
+          Message msg;
+        };
+        std::vector<ToolResultEntry> batch;
+        std::unordered_map<std::string, size_t> by_id;
+        bool batch_has_media = false;
         while (i + 1 < msgs.size() && msgs[i + 1].role == "tool") {
           const auto &result = msgs[++i];
           if (!result.tool_call_id || !result.tool_call_id->is_string())
             return fail(err, "NemoChonk requires tool_call_id on tool results.");
           Message original;
-          if (!content_parts(messages.arr[i], "tool", "tool", original, false, err)) return false;
-          if (!results.emplace(result.tool_call_id->str, original.content()).second)
+          if (!content_parts(messages.arr[i], "tool", "tool", original, opt.images, err)) return false;
+          if (original.image.size() > original.parts.size())
+            return fail(err, "Internal error: malformed tool media parts.");
+          if (!original.image.empty()) {
+            original.image.resize(original.parts.size(), 0);
+            for (uint8_t kind : original.image) {
+              if (kind == 2) return fail(err, "NemoChonk does not support video input.");
+              if (kind != 0) batch_has_media = true;
+            }
+          }
+          const size_t idx = batch.size();
+          if (!by_id.emplace(result.tool_call_id->str, idx).second)
             return fail(err, "Duplicate tool result ID.");
+          batch.push_back({result.tool_call_id->str, std::move(original)});
         }
+        std::vector<size_t> emit_order;
+        emit_order.reserve(calls.size());
         for (const auto *call : calls) {
-          auto it = results.find(call->id);
-          if (it == results.end()) return fail(err, "Missing or duplicate tool call ID.");
-          token("[TOOL_RESULTS]");
-          data(it->second);
-          token("[/TOOL_RESULTS]");
-          results.erase(it);
+          auto it = by_id.find(call->id);
+          if (it == by_id.end()) return fail(err, "Missing or duplicate tool call ID.");
+          emit_order.push_back(it->second);
+          by_id.erase(it);
         }
-        if (!results.empty()) return fail(err, "Unexpected tool result ID.");
+        if (!by_id.empty()) return fail(err, "Unexpected tool result ID.");
+        auto emit_tool_msg = [&](const Message &tm) {
+          token("[TOOL_RESULTS]");
+          for (size_t p = 0; p < tm.parts.size(); ++p) {
+            const uint8_t kind = p < tm.image.size() ? tm.image[p] : 0;
+            if (kind == 1) {
+              token("[IMG]");
+            } else if (!tm.parts[p].empty()) {
+              data(tm.parts[p]);
+            }
+          }
+          token("[/TOOL_RESULTS]");
+        };
+        if (batch_has_media) {
+          for (const auto &entry : batch) emit_tool_msg(entry.msg);
+        } else {
+          for (size_t idx : emit_order) emit_tool_msg(batch[idx].msg);
+        }
       } else {
         return fail(err, "Unexpected NemoChonk role or unpaired tool result.");
       }

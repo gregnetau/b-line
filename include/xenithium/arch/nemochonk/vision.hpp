@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "xenithium/server/server.hpp"
+#include "xenithium/util/video.hpp"
 #include "xenithium/util/image.hpp"
 
 namespace sycl {
@@ -38,6 +39,12 @@ struct PixtralConfig {
   int head_dim() const { return hidden / heads; }
   int patch_dim() const { return 3 * patch_size * patch_size; }
   int merge_factor() const { return patch_size * spatial_merge; }
+  // Card 0 scratch the encoder allocates at the first image of max_pixels and keeps (Impl::ensure_gpu_scratch).
+  int64_t scratch_bytes(int64_t max_pixels) const {
+    const int64_t patches = max_pixels / (patch_size * patch_size);
+    return patches * (int64_t(hidden) * (4 + 2 * 4 + 2 * 3 + 2) + int64_t(intermediate) * 2 * 2 + patch_dim() * 2 +
+                      text_hidden + head_dim() / 2 * 4 * 2);
+  }
 };
 
 struct PixtralStats {
@@ -102,9 +109,18 @@ class PixtralVisionStore {
 
 class PixtralMediaHook final : public server::MediaHook {
  public:
-  explicit PixtralMediaHook(PixtralVisionStore &store) : store_(store) {}
+  explicit PixtralMediaHook(PixtralVisionStore &store, const std::string &vision_ffmpeg = {}) : store_(store) {
+    if (!vision_ffmpeg.empty()) {
+      std::string why;
+      (void)util::find_video_tools(vision_ffmpeg, tools_, why);
+    }
+  }
   bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner = 0) override {
     return store_.add_image(img, out, status, err, owner);
+  }
+  bool decode_image_aux(const std::string &bytes, util::Image &out, std::string &err) override {
+    if (tools_.ffmpeg.empty()) return false;
+    return util::decode_image_ffmpeg(bytes, tools_, 120.0, out, err);
   }
   int32_t image_token() const override { return store_.config().image_token_id; }
   int64_t max_pixels() const override { return store_.max_pixels(); }
@@ -112,6 +128,7 @@ class PixtralMediaHook final : public server::MediaHook {
 
  private:
   PixtralVisionStore &store_;
+  util::VideoTools tools_;
 };
 
 std::string resolve_vision_pack_dir(const std::string &vision_model_opt, const std::string &model_dir);

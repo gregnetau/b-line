@@ -787,12 +787,17 @@ int parse(int argc, char **argv, serve::Options &o) {
     }
     // q38-q4 (B1): allow direct xenithium-server launches (e.g. knobs.env) to pass these knobs via env when the CLI
     // flag is omitted; an explicit CLI flag always wins. Raw getenv so explicit "0" overrides non-zero defaults.
+    o.drafter_cut_explicit = given("--drafter-cut");
+    o.draft_vocab_explicit = given("--draft-vocab");
+    o.drafter_tree_explicit = given("--drafter-tree");
+    o.drafter_tree_wide_explicit = given("--drafter-tree-wide");
     if (!given("--drafter-cut"))
       if (const char *v = std::getenv("XEN_DRAFTER_CUT"); v && v[0] != '\0') {
         char *end = nullptr;
         errno = 0;
         const double x = std::strtod(v, &end);
         o.drafter_cut = (errno == 0 && end != v && *end == '\0' && std::isfinite(x)) ? x : -1.0;
+        o.drafter_cut_explicit = true;
       }
     if (!given("--sample-threads"))
       if (const char *v = std::getenv("XEN_SAMPLE_THREADS"); v && v[0] != '\0') {

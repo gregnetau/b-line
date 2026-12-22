@@ -1204,6 +1204,13 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Gives (1): + bit-equality of prompt reading with generation.\n"
        "Takes (1): - a little prompt reading speed."},
+      {"XEN_MOE_GU_PAIR",
+       "qwen38 diagnostic: the prompt's expert gate_up at 512 columns per card (Qwen4-35B-A3B on one card) on the pair block kernel instead of the split one.\n"
+       "\n"
+       "`empty`  the split kernel: gate and up tiles on separate threads (the default)\n"
+       "`1`  the pair kernel: one thread per gate and up tile pair\n"
+       "\n"
+       "Output: the same bits. Takes (1): - prompt reading speed."},
       {"XEN_PLE_RESIDENT",
        "qwen38 / Qwen4: the PLE (engram) n-gram table copied into host RAM at load instead of read per step from its files through the page cache.\n"
        "\n"
@@ -2536,6 +2543,12 @@ std::vector<Spec> schema() {
     s.scope = Scope::Qwen38;
     s.choices = {"", "1"};
     s.names = {{"", "8 tiles (default)"}, {"1", "1 (bits of the generation step)"}};
+  }
+  {
+    auto &s = add("XEN_MOE_GU_PAIR", "Expert gate_up pair kernel", dg, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
   }
   {
     auto &s = add("XEN_PLE_RESIDENT", "PLE table in host RAM", dg, Kind::Choice);

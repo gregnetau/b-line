@@ -22,7 +22,10 @@ inline uint64_t mix64(uint64_t z) {  // splitmix64's finaliser
 
 inline float gumbel(uint64_t key, uint64_t pos, int32_t token) {
   const uint64_t h = mix64(key ^ mix64(pos * 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(static_cast<uint32_t>(token))));
-  const float u = (static_cast<float>(static_cast<uint32_t>(h >> 40)) + 0.5f) * (1.0f / 16777216.0f);  // (0, 1), 24 bits
+  // (0, 1), 24 bits. The top code 2^24 - 1 rounds to 2^24 on the + 0.5f (ties to even: 16,777,215.5 is not a float), so
+  // u would be exactly 1 and the noise +inf (a token outside every logit's reach, 1 in 2^24 tokens: ~1.5 % of the steps
+  // over a whole 248K vocabulary). fmin keeps it at the largest float below 1; every other code's u is unchanged.
+  const float u = std::fmin((static_cast<float>(static_cast<uint32_t>(h >> 40)) + 0.5f) * (1.0f / 16777216.0f), 0x1.fffffep-1f);
   return -std::log(-std::log(u));
 }
 

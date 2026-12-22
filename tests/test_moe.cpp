@@ -2905,6 +2905,48 @@ void test_moe_peer_vs_host(const xenithium::l0::Loader &loader, const Model &m0,
     }
 }
 
+// The block gate_up at 512 columns per card: the split kernel (gate and up tiles on separate threads, the default) and
+// the pair kernel (MoeRowsScratch:gu_pair) give the same output bits through moe_rows, one card.
+void test_gu_split(xenithium::Fabric &f, const Model &m0, int M) {
+  Model m = m0;
+  m.s.tp = true;
+  k::MoeShape s = m.s;
+  s.cards = 1;
+  s.card = 0;
+  char tag[96];
+  std::snprintf(tag, sizeof tag, "qwen4 dims, gate_up split == pair, %d rows", M);
+  if (!k::moe_rows_gate_up_split_shape(s)) {
+    expect(false, std::string(tag) + ": the split shape is not taken at 512 columns");
+    return;
+  }
+  Card d = make_card(f, 0, m, 1);
+  std::vector<void *> mem;
+  k::MoeRowsScratch rs = rows_scratch(f, 0, s, M, m.router_n, mem);
+  rows_blocks(f, 0, s, M, m.router_n, mem, rs);
+  std::mt19937 rng(777u + M);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  const int Mp = (M + 63) / 64 * 64;
+  std::vector<float> xv(static_cast<size_t>(Mp) * s.hidden);
+  for (auto &v : xv) v = k::bf16_value(k::bf16_bits(nd(rng)));
+  const auto xb = bits_of(xv);
+  auto &q = f.compute(0);
+  auto *x = static_cast<bf16 *>(f.alloc(0, xb.size() * 2));
+  auto *out = static_cast<bf16 *>(f.alloc(0, xb.size() * 2));
+  q.memcpy(x, xb.data(), xb.size() * 2).wait();
+  auto run = [&](bool pair) {
+    rs.gu_pair = pair;
+    k::moe_rows(q, s, M, x, d.w, rs, nullptr, 0, out, false, true);
+    q.wait_and_throw();
+    return read16(q, out, static_cast<size_t>(M) * s.hidden);
+  };
+  const auto a = run(false), b = run(true), c = run(false);
+  expect(a == b && a == c, tag);
+  f.release(x);
+  f.release(out);
+  for (void *p : mem) f.release(p);
+  free_card(f, d);
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
@@ -2984,6 +3026,7 @@ int main() {
         test_cards(f, tp, "qwen4 dims, TP");
       }
       for (int M : {1, 37, 300}) test_rows(f, q4, "qwen4 dims, moe_rows", M);
+      for (int M : {1, 37, 300, 2100}) test_gu_split(f, q4, M);
       // c587: the opt-in test-time top-k with token_alpha (moe_topk_norm.hpp): the route's picks and weights against the host
       // reference (moe_route_row_ref, itself checked against Eq. 4 by test-moe-topk-host) in decode, the wide steps, two cards and
       // the prompt path (moe_rows), at 4 / 12 / 16 experts per token (norm_k = k_train 8) and 16 plain.

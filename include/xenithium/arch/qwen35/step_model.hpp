@@ -28,6 +28,7 @@ class StepModelAdapter final : public core::StepModel {
   // rows one decode step carries in all (the engine sizes speculative segments by it)
   int max_rows() const override { return m_.step_rows(); }  // llama / flint: 8
   int seg_rows_max() const override { return m_.seg_rows_max(); }
+  int lookup_seg_rows_max() const override { return m_.lookup_seg_rows_max(); }
   int prefill_chunk() const override { return m_.prefill_chunk(); }
   void begin(int slot) override;
   void note_prompt(int slot,int64_t total,int64_t restored) override { m_.note_prompt(slot,total,restored); }
@@ -175,6 +176,9 @@ class StepModelAdapter final : public core::StepModel {
   void row_logprobs(int rows, const int32_t *targets, int top_n, core::TokenLogprob *out) override;
   void prefill_logprobs(int32_t token, int top_n, core::TokenLogprob &out) override;
   void prefill_each(int slot, const int32_t *tokens, int n, int32_t next, const EachFn &on_rows) override;
+  bool device_sample() const override { return m_.device_sample(); }
+  bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override { return m_.sample_gpu(rows, reqs, out); }
+  bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override { return m_.prefill_sample_gpu(last_, req, out); }
   int cand_tiles() const override { return HeadCands::max_tiles(); }  // 
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override { return m_.logits_cands(rows, T, ids, vals); }
   // the shared KV pool (ModelOptions:kv_pool_tokens); 0 with the fixed per-slot layout
@@ -196,6 +200,21 @@ class StepModelAdapter final : public core::StepModel {
   void snap_free(int id) override { m_.snap_free(id); }
   bool snap_live(int slot) const override { return m_.live_ok(slot); }
   void resume(int slot) override { m_.use_slot(slot); }
+  bool spill_on() const override { return m_.spill_on(); }
+  uint64_t spill_model_tag() const override { return m_.spill_model_tag(); }
+  void spill_clear() override { m_.spill_clear(); }
+  uint64_t snap_spill(int slot, int id) override {
+    (void)slot;
+    return m_.spill_snapshot(id);
+  }
+  uint64_t kv_spill(int slot, int64_t tokens) override { return m_.spill_kv(slot, tokens); }
+  uint64_t kv_spill_for(int slot, int64_t tokens, uint64_t snap_key) override { return m_.spill_kv(slot, tokens, snap_key); }
+  bool kv_restore(int slot, uint64_t key, int64_t tokens) override { return m_.spill_load_kv(key, slot, tokens); }
+  bool snap_restore_disk(int slot, uint64_t key) override { return m_.spill_load_snapshot(key, slot); }
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override { m_.spill_drop(kv_key, snap_key); }
+  bool spill_has(uint64_t key) const override { return m_.spill_has(key); }
+  uint64_t spill_disk_bytes() const override { return m_.spill_disk_bytes(); }
+  uint64_t spill_evictions() const override { return m_.spill_evictions(); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   int64_t kv_held_tokens(int slot) const override { return m_.kv_held_tokens(slot); }
   int kv_page_tokens() const override { return Model::k_page_tokens; }

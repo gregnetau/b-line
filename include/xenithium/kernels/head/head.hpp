@@ -95,9 +95,9 @@ void draft_gumbel(sycl::queue &q, float *logits, int ld, int rows, int n, int co
 // (a work-group-wide radix select over the tile keys of a card's head slice would have its
 // histogram bins all hit by keys sharing their high bits). n % 16 == 0, 16 T <= n / 16, T 1..kHeadTilesMax.
 // Every tile of a row's top T token logits is among its top T tiles (a token's tile maximum is >= the token).
-// A row past 8,192 tiles (TP1: the whole 248,320-column vocabulary on one card) runs as P = head_select_parts(n) equal
+// A row past 16,384 tiles (1,024 super tiles; TP1's whole 248,320-column vocabulary is 15,520) runs as P = head_select_parts(n) equal
 // parts, each its own top T (the same argument per part, as per card under TP2): tiles holds P x T per row,
-// tiles[r * P T + p T + i], part p's tiles ascending (absolute tile ids). P = 1 up to 8,192 tiles (TP2's 7,760).
+// tiles[r * P T + p T + i], part p's tiles ascending (absolute tile ids). P = 1 up to 16,384 tiles (TP1's 15,520, TP2's 7,760).
 inline constexpr int kHeadTilesMax = 64;
 int head_select_parts(int n);
 size_t head_select_scratch_bytes(int n);
@@ -108,7 +108,7 @@ sycl::event head_select_tiles(sycl::queue &q, const float *logits, int ld, int r
 // head_cand_tiles: the host sampler's candidates of a sampled step without copying the
 // rows. head_select_tiles' selection on the bf16-ROUNDED tile maxima (the values the host sampler compares; -0 == +0, NaN
 // never selected; ties to the lowest tile = the lowest ids), then the T tiles' raw fp32 values gathered into
-// vals [rows][T][16] (tile tiles[r * T + i], column j at vals[(r * T + i) * 16 + j]; P x T per row past 8,192 tiles).
+// vals [rows][T][16] (tile tiles[r * T + i], column j at vals[(r * T + i) * 16 + j]; P x T per row past 16,384 tiles).
 // Exactness: under the host's order
 // every token outside a card's T tiles is below each selected tile's best
 // token, so for k <= T the k best of the union of both cards' candidates are the row's k best. Returns the gather;

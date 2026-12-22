@@ -13,6 +13,7 @@
 #include <random>
 #include <vector>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <sycl/sycl.hpp>
@@ -179,13 +180,25 @@ int main(int argc, char **argv) {
   std::printf(fails ? "RESULT FAIL (%d)\n" : "RESULT PASS (%d fails)\n", fails);
   if (fails) return 1;
   // phase 2: the production dispatch. Re-exec this binary with XEN_DS41_CORE_XMX=1 (the switch is parsed once per process) and check that attn_core_fast takes the XMX path.
+  // In a child process, as ds41_idx_xmx_card_test: an execv of this one replaces its address space under a live SYCL /
+  // Level Zero runtime, which can hang the new image.
   setenv("XEN_DS41_CORE_XMX", "1", 1);
   std::fflush(stdout);
-  char arg0[] = "dispatch";
-  char *av[] = {argv[0], arg0, nullptr};
-  execv("/proc/self/exe", av);
-  std::printf("FAIL: re-exec for the dispatch check failed\n");
-  return 1;
+  const pid_t pid = fork();
+  if (pid == 0) {
+    char arg0[] = "dispatch";
+    char *av[] = {argv[0], arg0, nullptr};
+    execv("/proc/self/exe", av);
+    static const char msg[] = "FAIL: exec for the dispatch check failed\n";  // async-signal-safe after fork
+    (void)!write(STDOUT_FILENO, msg, sizeof msg - 1);
+    _exit(1);
+  }
+  int status = 0;
+  if (pid < 0 || waitpid(pid, &status, 0) != pid) {
+    std::printf("FAIL: fork for the dispatch check failed\n");
+    return 1;
+  }
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
 // attn_core_fast with XEN_DS41_CORE_XMX=1 must launch the XMX part kernel for a prefill call (round_p, linear window, bf16 pool) and produce partials equal to a direct XMX call

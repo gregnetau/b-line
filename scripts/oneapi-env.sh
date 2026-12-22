@@ -47,7 +47,7 @@ elif [ -z "${XEN_ONEAPI:-}" ] && [ -f "$_xen_root/setvars.sh" ]; then
   # newest version
   . "$_xen_root/setvars.sh" --force >/dev/null 2>&1
 fi
-if [ -z "${XEN_ONEAPI:-}" ] && ! command -v icpx >/dev/null 2>&1; then
+if ! command -v icpx >/dev/null 2>&1; then
   # last resort: the component layout's compiler dir (newest >= 2026.2, else latest) and its dnnl (newest >= 2026.1,
   # else latest), put on PATH / LD_LIBRARY_PATH (plain sh, as the rest of this file: no compgen or process substitution)
   _xen_cv=$(_xen_ver_ge "$_xen_root/compiler" 2)
