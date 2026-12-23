@@ -92,6 +92,7 @@ xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize,
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if(XENITHIUM_NEMOCHONK)
   xenithium_test(nemochonk-host LIBS xenithium_model xenithium_text xenithium_serve)
+  xenithium_test(inkling2-iq-host LIBS ${CMAKE_DL_LIBS})
   target_link_options(xenithium-test-nemochonk-host PRIVATE -fiopenmp)
   xenithium_test(nemochonk-gdp GPU LIBS xenithium_arch xenithium_model xenithium_pack)
   # The CPU quantization oracle must use correctly rounded FP32 division
@@ -127,6 +128,11 @@ target_compile_definitions(xenithium-test-ds41-ref PRIVATE XENITHIUM_SOURCE_DIR=
 # xen-ds41-m2-fixes: rope float32, torch top-k tie order, Engram int64 guard, vs real torch output (tests/data/ds41/gen_torch_golden.py)
 xenithium_test(ds41-fixes SOURCE host/ds41_fixes.cpp LIBS xenithium_model)
 target_compile_definitions(xenithium-test-ds41-fixes PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+# v1.5 clean-room cross-model Engram graft host core gate: UTF-8 holdback/fuzz, tree clone/rollback, Layer-1 Plan/RowCache, adapter loader, alpha=0 bypass, CLI flags, spill-tag & clean-room IP check
+xenithium_test(engram-graft-host LIBS xenithium_engram_graft xenithium_model xenithium_serve Threads::Threads)
+target_sources(xenithium-test-engram-graft-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+target_compile_definitions(xenithium-test-engram-graft-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)

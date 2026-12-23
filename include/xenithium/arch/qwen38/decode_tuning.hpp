@@ -24,6 +24,21 @@ inline bool resolve_dflash_wire_bf16(bool decode_wire_bf16, const char *env_val)
   throw std::invalid_argument("XEN_DFLASH_WIRE_BF16=" + std::string(sv) + ": use 0 or 1 (unset follows --decode-wire)");
 }
 
+// Qwen4-35B-A3B (qwen4_moe) DFlash-2 / DBlaze-FT drafters are trained on --drafter-feat-tap 1
+// (next-layer attention input HC mix) and perform best checking every draft (--drafter-cut 0.0).
+// Auto-default both for Qwen4 when a DFlash-2 drafter is configured unless explicitly overridden.
+inline int resolve_dflash_feat_tap(bool is_qwen4, bool has_dflash, int opt_val, bool opt_explicit) {
+  if (opt_explicit) return opt_val;
+  if (is_qwen4 && has_dflash) return 1;
+  return opt_val;
+}
+
+inline double resolve_dflash_cut(bool is_qwen4, bool has_dflash, double opt_val, bool opt_explicit) {
+  if (opt_explicit) return opt_val;
+  if (is_qwen4 && has_dflash) return 0.0;
+  return opt_val;
+}
+
 // Strict 0/1 parser for qwen38 decode env switches (nullptr / empty / "0" -> false; "1" -> true; else throws).
 inline bool parse_dec_flag(const char *name, const char *value) {
   if (!value || value[0] == '\0' || std::string_view(value) == "0") return false;

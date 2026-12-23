@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -44,7 +45,7 @@ class PickMerge;
 // a stale key), so every mailbox access is an uncached L1/L3 load or store, with a fence inside the spin so the load
 // is not hoisted.
 template <bool WIRE>
-sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, PickWire w, int32_t *tokens) {
+sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, PickWire w, int32_t *tokens, float *max_vals) {
   namespace esimd = sycl::ext::intel::esimd;
   constexpr int kMergeGroup = kStepRows64;
   return q.parallel_for<PickMerge<WIRE>>(sycl::nd_range<1>(kMergeGroup, kMergeGroup), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
@@ -99,6 +100,16 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
         if (w.peer2_inbox) hop(w.inbox, w.peer2_inbox, kPickWireWords, w.spin_backoff);
       }
       tokens[r] = static_cast<int32_t>(0xFFFFFFFEu - static_cast<uint32_t>(best));
+      if (max_vals) {
+        const uint32_t ord = static_cast<uint32_t>(best >> 32);
+        float mv = std::numeric_limits<float>::quiet_NaN();
+        if (ord != 0u) {
+          const uint16_t b = (ord & 0x8000u) ? static_cast<uint16_t>(ord & 0x7fffu)
+                                             : static_cast<uint16_t>(~ord & 0xffffu);
+          mv = sycl::bit_cast<float>(static_cast<uint32_t>(b) << 16);
+        }
+        max_vals[r] = mv;
+      }
     }
     if constexpr (WIRE) {
       esimd::barrier();
@@ -144,7 +155,7 @@ int pick_chunks(int n) { return (n + kPickChunk - 1) / kPickChunk; }
 size_t pick_scratch_bytes(int n) { return static_cast<size_t>(kPickMaxRows) * pick_chunks(n) * sizeof(uint64_t); }
 
 sycl::event greedy_pick(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, void *scratch, const PickWire *wire,
-                        int32_t *tokens, sycl::event *chunks_event) {
+                        int32_t *tokens, sycl::event *chunks_event, float *max_vals) {
   if (rows < 1 || rows > kPickMaxRows || n < 1 || ld < n) throw std::invalid_argument("greedy_pick: shape");
   const int chunks = pick_chunks(n);
   auto *keys = static_cast<uint64_t *>(scratch);
@@ -160,7 +171,8 @@ sycl::event greedy_pick(sycl::queue &q, const float *logits, int ld, int rows, i
     if (lid == 0) keys[static_cast<size_t>(r) * chunks + ch] = best;
   });
   if (chunks_event) *chunks_event = ce;
-  return wire ? merge<true>(q, keys, rows, chunks, *wire, tokens) : merge<false>(q, keys, rows, chunks, PickWire{}, tokens);
+  return wire ? merge<true>(q, keys, rows, chunks, *wire, tokens, max_vals)
+              : merge<false>(q, keys, rows, chunks, PickWire{}, tokens, max_vals);
 }
 
 uint64_t pick_key(float logit, int64_t global_index) { return make_key(logit, static_cast<uint32_t>(global_index)); }

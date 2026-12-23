@@ -28,7 +28,7 @@ int64_t one_int(const Value &o, const char *k) {
 }
 }  // namespace
 
-Plan Plan::load(const std::string &path) {
+Plan Plan::load(const std::string &path, bool layer1_only) {
   std::ifstream f(path, std::ios::binary);
   if (!f) throw std::runtime_error("engram.json: cannot open " + path);
   std::stringstream ss;
@@ -50,6 +50,27 @@ Plan Plan::load(const std::string &path) {
   if (p.rows.size() != p.layers.size()) throw std::runtime_error("engram.json: rows does not match layer_ids");
   for (int64_t m : p.token_map)
     if (m < -1 || m >= p.compressed_vocab) throw std::runtime_error("engram.json: token_map holds an id outside the compressed vocabulary");
+  if (layer1_only) {
+    size_t l1_idx = p.layers.size();
+    for (size_t i = 0; i < p.layers.size(); ++i) {
+      if (p.layers[i] == 1) {
+        l1_idx = i;
+        break;
+      }
+    }
+    if (l1_idx == p.layers.size()) throw std::runtime_error("engram.json: layer1_only requested but layer 1 is not in layer_ids");
+    const size_t nl = p.layers.size();
+    if (nl == 0 || p.primes.size() % nl != 0 || p.multipliers.size() % nl != 0)
+      throw std::runtime_error("engram.json: primes/multipliers size is not divisible by layer_ids count");
+    const size_t primes_per_layer = p.primes.size() / nl;
+    const size_t mult_per_layer = p.multipliers.size() / nl;
+    p.layers = {1};
+    p.rows = {p.rows[l1_idx]};
+    p.primes.assign(p.primes.begin() + static_cast<std::ptrdiff_t>(l1_idx * primes_per_layer),
+                    p.primes.begin() + static_cast<std::ptrdiff_t>((l1_idx + 1) * primes_per_layer));
+    p.multipliers.assign(p.multipliers.begin() + static_cast<std::ptrdiff_t>(l1_idx * mult_per_layer),
+                         p.multipliers.begin() + static_cast<std::ptrdiff_t>((l1_idx + 1) * mult_per_layer));
+  }
   const Value *tabs = j.get_object("tables_in_place");
   if (!tabs) throw std::runtime_error("engram.json: tables_in_place missing");
   for (size_t i = 0; i < p.layers.size(); ++i) {

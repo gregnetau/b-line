@@ -59,6 +59,7 @@ struct DeployParams {
   int kv_bytes = 2;  // 2 = bf16 KV, 1 = 8-bit KV (+ one fp32 scale per token and head)
   bool kv_v4 = false;  // with kv_bytes 1: V as 4-bit codes (qwen38's int8-v4 KV)
   bool drafter = false;  // an MTP drafter layer is loaded (adds its KV and weights)
+  bool force_col_split = false;  // TP2: force column/weight split (e.g. vision, spill, drafter, engram-graft)
   int64_t kv_tokens = 0;  // KV tokens held in all (a shared pool); 0 = context x seqs
   double unique_experts = 0;  // routed experts touched per layer per step; 0 = independent-routing estimate
   double bandwidth_gbs = util::plan_card().floor_gbs;  // VRAM read floor (GB/s, 1e9); util/cards.hpp

@@ -159,6 +159,8 @@ struct Options {
   bool draft_vocab_explicit = false;
   bool drafter_tree_explicit = false;
   bool drafter_tree_wide_explicit = false;
+  bool drafter_wide_explicit = false;
+  bool drafter_feat_tap_explicit = false;
   // With a block drafter: the block drafter drafts steps of fewer sequences than this, the checkpoint's MTP layer
   // steps from this many on (the default 9: the block drafter for 1-8 sequences)
   int drafter_mtp_from = 9;
@@ -172,10 +174,17 @@ struct Options {
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
   int copy_lookup = 0;  // lossless suffix/n-gram context copy lookup (0 = off, 1 = on; --copy-lookup / XEN_MUSE_COPY_LOOKUP)
+  std::string qsa_model;  // opt-in distilled KVQSA global indexer safetensors (--qsa-model / XEN_MUSE_QSA_MODEL / XEN_QSA_MODEL)
+  std::string selfspec_lora;  // opt-in 1-Loop Self-Speculative LoRA adapter dir/file (--selfspec-lora / XEN_SELFSPEC_LORA; inkling2)
+  int qsa_topk = 512;     // selected 4-token blocks per global layer (--qsa-topk / XEN_MUSE_QSA_TOPK, 64..2048)
   int conf_rows = 1;  // rows by the drafts' confidence (0 = off, 1 = on, the default; qwen38 with the DFlash drafter)
 
   // ---- adapters ----
   std::string lora;  // a PEFT LoRA adapter directory (adapter_model.safetensors + adapter_config.json); qwen35 / llama only
+  // v1.5 clean-room Layer-1 Engram graft (opt-in; completely disabled when engram_graft is empty)
+  std::string engram_graft;         // --engram-graft FILE (bline-engram-graft-v1 .safetensors)
+  std::string engram_tables;        // --engram-tables DIR (directory holding engram-L1.json or engram.json)
+  double engram_graft_alpha = 1.0;  // --engram-graft-alpha F (>= 0; 0.0 = bit-exact bypass)
 
   // ---- prefix cache ----
   int prefix_cache = 1;

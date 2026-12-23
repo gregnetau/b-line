@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/arch/qwen38/decode_tuning.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
 #include "xenithium/kernels/embed/ple_ref.hpp"
@@ -712,6 +713,15 @@ int main() {
     nvfp4();
     resident_rows();
     pool_auto();
+    // Qwen4 zero-flag DFlash-2 defaults (feat_tap=1, cut=0.0) with strict explicit override & non-Qwen4 isolation
+    expect(q38::resolve_dflash_feat_tap(true, true, 0, false) == 1, "qwen4 + dflash zero-flag defaults feat_tap=1");
+    expect(q38::resolve_dflash_cut(true, true, 0.02, false) == 0.0, "qwen4 + dflash zero-flag defaults cut=0.0");
+    expect(q38::resolve_dflash_feat_tap(true, true, 0, true) == 0, "qwen4 + dflash explicit feat_tap=0 wins");
+    expect(std::fabs(q38::resolve_dflash_cut(true, true, 0.05, true) - 0.05) < 1e-9, "qwen4 + dflash explicit cut=0.05 wins");
+    expect(q38::resolve_dflash_feat_tap(false, true, 0, false) == 0, "qwen38 Flash-Next keeps feat_tap=0");
+    expect(std::fabs(q38::resolve_dflash_cut(false, true, 0.02, false) - 0.02) < 1e-9, "qwen38 Flash-Next keeps cut=0.02");
+    expect(q38::resolve_dflash_feat_tap(true, false, 0, false) == 0, "qwen4 MTP-only keeps feat_tap=0");
+    expect(std::fabs(q38::resolve_dflash_cut(true, false, 0.02, false) - 0.02) < 1e-9, "qwen4 MTP-only keeps cut=0.02");
   } catch (const std::exception &e) {
     expect(false, std::string("exception: ") + e.what());
   }

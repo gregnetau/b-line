@@ -845,7 +845,7 @@ bool Tokenizer::Impl::load_added(const json::Value &root, const std::string &pat
                              e.second == "<tool_response>" || e.second == "</tool_response>" ||
                              // Muse-Glimmer: the message frame its parser reads (parser_muse.cpp). <|eot|> ends the turn
                              // (an EOS id) and stays skipped.
-                             e.second == "<|start|>" || e.second == "<|message|>" || e.second == "<|eom|>"))
+                             e.second == "<|start|>" || e.second == "<|message|>" || e.second == "<|eom|>" || e.second == "<|message_model|>" || e.second == "<|content_thinking|>" || e.second == "<|content_text|>" || e.second == "<|content_invoke_tool_json|>" || e.second == "<|content_invoke_tool_text|>" || e.second == "<|end_message|>"))
       special[e.first] = 2;
   if (sp) {
     byte_of.resize(n_ids, -1);

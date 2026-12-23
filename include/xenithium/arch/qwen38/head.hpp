@@ -35,6 +35,7 @@ class Head {
     bf16 *out = nullptr;     // [kRows][hidden]
     float *logits = nullptr; // [kRows][vocab / cards]
     int32_t *tokens = nullptr;
+    float *max_vals = nullptr;
     void *scratch = nullptr;
     kernels::PickWire wire;
   };
@@ -76,6 +77,7 @@ class Head {
   const bf16 *embed_table(int c) const { return embed_[static_cast<size_t>(c)]; }
   void wait();
   std::vector<int32_t> tokens(int card, int rows);
+  void tokens_and_maxes(int card, int rows, std::vector<int32_t> &toks, std::vector<float> &maxes);
 
   const Card &card(int c) const { return cards_[static_cast<size_t>(c)]; }
   // The final mixer's and lm_head's weights on card c (the many-row head of prompt logprobs).

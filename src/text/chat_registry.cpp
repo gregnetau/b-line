@@ -30,6 +30,7 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id) {
   // Muse-Glimmer: prompts come from the checkpoint's own chat_template.jinja (the Jinja renderer); its own parser
   // reads the recipient of each message (parser_muse.cpp)
   if (arch_id == "muse") return make_muse_chat_format();
+  if (arch_id == "inkling2") return make_inkling_chat_format();
   // DeepSeek-V4.1-Flash: DSML tool calls, numeric reasoning effort (c360 ds41-ready)
   if (arch_id == "deepseek41") return make_chat_format(ChatTemplate::dsv41);
   return nullptr;

@@ -25,7 +25,7 @@ struct Plan {
     int64_t rows = 0;
   };
   std::vector<File> files;  // per layer, same order as `layers`; an empty path = the table is not on this disk
-  static Plan load(const std::string &engram_json);  // throws std::runtime_error with the reason
+  static Plan load(const std::string &engram_json, bool layer1_only = false);  // throws std::runtime_error with the reason
 };
 
 class FileRows : public RowSource {

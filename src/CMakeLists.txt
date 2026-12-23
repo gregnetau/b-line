@@ -16,7 +16,7 @@
 # Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 
 option(XENITHIUM_NEMOCHONK "Build the experimental dual-B60 NemoChonk Preview runtime" OFF)
-set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint deepseek41 ds41 muse nemo CACHE INTERNAL "arch modules under src/arch/")
+set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint deepseek41 ds41 muse nemo inkling2 CACHE INTERNAL "arch modules under src/arch/")
 if(XENITHIUM_NEMOCHONK)
   list(APPEND XENITHIUM_ARCHS nemochonk)
   set_property(SOURCE model/registry.cpp serve/registry.cpp APPEND PROPERTY COMPILE_DEFINITIONS XENITHIUM_NEMOCHONK)
@@ -34,7 +34,7 @@ target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/json_regex.cpp text/jinja.cpp text/chat_registry.cpp
   text/chat/nemochonk.cpp text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_qwen4.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_dsv41.cpp
-  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_dsv41.cpp text/chat/parser_muse.cpp text/chat/formats.cpp)
+  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_dsv41.cpp text/chat/parser_muse.cpp text/chat/parser_inkling.cpp text/chat/formats.cpp)
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 
@@ -58,6 +58,16 @@ target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_pack Threa
 # ds41 host sources (device_weights.hpp -> iq_experts.hpp) include the kernels' portable bodies as "ds41/iqk_body.hpp"
 target_include_directories(xenithium_model PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kernels)
 
+# v1.5 clean-room Apache-2.0 cross-model Engram graft host core (UTF-8 suffix bridge, slot tracker, Layer-1 RowCache store, adapter loader)
+add_library(xenithium_engram_graft STATIC
+  engram_graft/utf8_bridge.cpp
+  engram_graft/graft_plan.cpp
+  engram_graft/graft_adapter.cpp
+  engram_graft/slot_tracker.cpp)
+xenithium_host(xenithium_engram_graft)
+target_include_directories(xenithium_engram_graft PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(xenithium_engram_graft PUBLIC xenithium_model xenithium_text Threads::Threads)
+
 # ---- device libraries ------------------------------------------------------------------------------------------------
 add_library(xenithium_rt STATIC rt/l0.cpp rt/device.cpp rt/fabric.cpp rt/card.cpp)
 xenithium_sycl(xenithium_rt)
@@ -65,9 +75,14 @@ target_link_libraries(xenithium_rt PUBLIC xenithium_util Threads::Threads)
 
 add_subdirectory(kernels)
 
+add_library(xenithium_engram_graft_gpu STATIC engram_graft/graft_layer.cpp)
+xenithium_sycl(xenithium_engram_graft_gpu)
+target_include_directories(xenithium_engram_graft_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(xenithium_engram_graft_gpu PUBLIC xenithium_engram_graft xenithium_rt xenithium_kernels Threads::Threads)
+
 add_library(xenithium_arch STATIC ${XENITHIUM_ARCH_DEVICE} load/dense_store.cpp)
 xenithium_sycl(xenithium_arch)
-target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithium_kernels)
+target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_engram_graft_gpu)
 
 # c220 ds41: DeepSeek-V4.1 device code in ONE library: the kernels (src/kernels/ds41), the forward ops and forward skeleton, the SYCL allocator
 # (src/arch/ds41/{forward*,device_alloc*}). Not linked into xenithium_arch or the server. IEEE fp32 divide and sqrt (the e4m3-scale fp4 round trip
