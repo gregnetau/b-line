@@ -2079,7 +2079,12 @@ struct EngineModel::Impl {
     static const bool on = [] { const char *e = std::getenv("XEN_MUSE_GEMM_GRID"); return e && std::string(e) == "1"; }();
     return on;
   }
-  int gemm_rows(int m) const { return gemm_grid() && m > 32 ? std::min(rows_max, (m + kGemmGrid - 1) / kGemmGrid * kGemmGrid) : m; }
+  // r0: the call's first row in the buffers. They hold rows_max rows (half on a row split), so the padding stops there.
+  int gemm_rows(int m, int r0 = 0) const {
+    if (!gemm_grid() || m <= 32) return m;
+    const int cap = (row_split ? (rows_max + 1) / 2 : rows_max) - r0;
+    return std::min(cap, (m + kGemmGrid - 1) / kGemmGrid * kGemmGrid);
+  }
   void qat_prequant(int c, const bf16 *a, int rows, int k) {
     if (!qat_onednn || !qat_used(rows)) return;
     CardState &S = cs[static_cast<size_t>(c)];
@@ -2419,7 +2424,7 @@ struct EngineModel::Impl {
                 const int gi = kvqsa->global_index(l);
                 if (gi >= 0) kvqsa->prefill_keys(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D);
               }
-              kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.qkvg4.n, w.qkvg4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.qkvg4.n, w.qkvg4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr,
                                             S.qkvg_f + static_cast<size_t>(r0) * QKVGl_w, QKVGl_w);
               break;
             }
@@ -2471,19 +2476,19 @@ struct EngineModel::Impl {
               break;
             }
             case 2:
-              kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.o4.n, w.o4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.o4.w, w.o4.s, w.o4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.o4.n, w.o4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.o4.w, w.o4.s, w.o4.corr,
                                             S.o_f + static_cast<size_t>(r0) * D, D);
               send1(c, i, r0, m, use);
               break;
             case 3: mid(c, i, r0, m, use); break;
             case 4: tail(c, i, r0, m, use, LaneTail{w.post_attn, w.pre_ffn, true, true, false}); break;
             case 5:
-              kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.mlp_gu4.n, w.mlp_gu4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.mlp_gu4.n, w.mlp_gu4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr,
                                             S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, 2 * Il_c);
               gpu::swiglu_qat_prequant(q, S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, Il_c, m, aqp(c, r0), sap(c, r0), rsp(c, r0));
               break;
             case 6:
-              kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.down4.n, w.down4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.down4.w, w.down4.s, w.down4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.down4.n, w.down4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.down4.w, w.down4.s, w.down4.corr,
                                             S.o_f + static_cast<size_t>(r0) * D, D);
               send1(c, i, r0, m, use);
               break;
