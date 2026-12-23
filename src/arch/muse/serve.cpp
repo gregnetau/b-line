@@ -12,6 +12,10 @@
 #include "xenithium/arch/muse/config.hpp"
 #include "xenithium/arch/muse/engine_model.hpp"
 #include "xenithium/arch/muse/vision.hpp"
+#include "engram_graft/graft_adapter.hpp"
+#include "engram_graft/graft_plan.hpp"
+#include "xenithium/engram_graft/graft_layer.hpp"
+#include "xenithium/kernels/rows.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -21,9 +25,16 @@
 namespace xenithium::arch::muse {
 namespace {
 
-// the drafter's depth: Muse uses --drafter-wide N as its fixed chain depth (drafts per pass, 1..15; default 7 = the
-// 8-row verify the competitor's n_max 6 also lands on)
-int drafter_depth_of(const serve::Options &o) { return o.drafter_wide > 0 ? o.drafter_wide : 15; }
+// Muse DBlaze-2 block-16 drafter depth: default 15 (full block-16) unless explicitly overridden via --drafter-wide.
+int drafter_depth_of(const serve::Options &o) {
+  return o.drafter_wide_explicit ? (o.drafter_wide > 0 ? o.drafter_wide : 15) : 15;
+}
+
+bool muse_needs_col_split(const serve::Options &o) {
+  const bool vision_on = (o.vision != 0 || o.vision_cpu != 0);
+  return o.kv == "int8" || o.kv == "int4" || o.slots > 1 || vision_on || !o.kv_spill_dir.empty() ||
+         !o.engram_graft.empty() || !o.qsa_model.empty() || (o.drafter != 0 && !o.drafter_model.empty());
+}
 
 void check(const serve::Options &o) {
   if ((o.tp != 1 && o.tp != 2 && o.tp != 4) || o.card != 0)
@@ -31,11 +42,11 @@ void check(const serve::Options &o) {
   if (o.kv != "bf16" && o.kv != "int8" && o.kv != "int4")
     throw serve::OptionError("Muse serves --kv bf16, int8, or int4 (int4 KV: all 52 layers rotated g64 asym int4 K/V, 4.5 bits/elem)");
   const char *tp2_row_env = std::getenv("XEN_MUSE_TP2_ROW");
-  const bool tp2_row = o.tp == 2 && (!tp2_row_env || std::string(tp2_row_env) != "0");
   const bool vision_on = (o.vision != 0 || o.vision_cpu != 0);
-  if (tp2_row && (o.kv == "int8" || o.kv == "int4" || o.slots > 1 || vision_on || !o.kv_spill_dir.empty() ||
-                  (o.drafter != 0 && !o.drafter_model.empty())))
-    throw serve::OptionError("Muse TP2 (row split) runs --kv bf16 --slots 1 without vision, spill, or a drafter; set XEN_MUSE_TP2_ROW=0 for TP2 weight split with --kv int8|int4 / --slots > 1 / --vision / --kv-spill-dir / --drafter-model");
+  const bool need_col = muse_needs_col_split(o);
+  const bool tp2_row = o.tp == 2 && (tp2_row_env && *tp2_row_env ? std::string(tp2_row_env) != "0" : !need_col);
+  if (tp2_row && need_col)
+    throw serve::OptionError("Muse TP2 (row split) runs --kv bf16 --slots 1 without vision, spill, engram-graft, qsa-model, or a drafter; unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0 for TP2 weight split");
   const bool step_wide = step_rows_env() > 16 && o.drafter != 0 && !o.drafter_model.empty();
   if (o.slots < 1 || o.slots > (step_wide ? 16 : 8))
     throw serve::OptionError(step_wide ? "Muse serves --slots 1..16 with XEN_MUSE_STEP_ROWS=32" : "Muse serves --slots 1..8 (1..16 with XEN_MUSE_STEP_ROWS=32 and the drafter)");
@@ -61,6 +72,26 @@ void check(const serve::Options &o) {
     }
   }
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
+  if (!o.engram_graft.empty()) {
+    if (tp2_row)
+      throw serve::OptionError("Muse --engram-graft requires TP1 or TP2/TP4 weight split (set XEN_MUSE_TP2_ROW=0)");
+    try {
+      const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      (void)engram_graft::load_layer1_plan(l1_json);
+      (void)engram_graft::resolve_donor_tokenizer_dir(o.engram_tables);
+      if (ad.meta.insertion_layer != 1)
+        throw serve::OptionError("Muse --engram-graft requires insertion_layer == 1 (got " +
+                                 std::to_string(ad.meta.insertion_layer) + ")");
+      if (ad.meta.d_model != 6656)
+        throw serve::OptionError("Muse --engram-graft d_model mismatch (expected 6656, got " +
+                                 std::to_string(ad.meta.d_model) + ")");
+    } catch (const serve::OptionError &) {
+      throw;
+    } catch (const std::exception &e) {
+      throw serve::OptionError(std::string("Muse --engram-graft invalid: ") + e.what());
+    }
+  }
 }
 
 int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 2048) : 1024; }
@@ -91,19 +122,53 @@ class Backend final : public serve::Backend {
     eo.prefill_chunk = chunk_of(o);
     eo.threads = o.threads;
     eo.kv = o.kv;
+    eo.force_col_split = muse_needs_col_split(o);
+    eo.qsa_model = o.qsa_model;
+    eo.qsa_topk = o.qsa_topk;
     const Config cfg_m = Config::load(o.model_dir);
     eo.snapshots = snapshots_of(o, cfg_m);
     if (o.drafter != 0 && !o.drafter_model.empty()) {
       eo.drafter_dir = o.drafter_model;
       eo.drafter_depth = drafter_depth_of(o);
       eo.drafter_tree = o.drafter_tree;
-      eo.drafter_tree_wide = o.drafter_tree_wide;
+      eo.drafter_tree_wide = o.drafter_tree_wide_explicit ? o.drafter_tree_wide : 23;
       eo.draft_vocab = o.draft_vocab_explicit ? o.draft_vocab : 0;
-      eo.drafter_cut = o.drafter_cut;
+      eo.drafter_cut = o.drafter_cut_explicit ? o.drafter_cut : 0.0;
       eo.drafter_dense_bytes = o.drafter_int4 != 0 ? 4 : 1;
       eo.copy_lookup = o.copy_lookup != 0;
     }
+    if (!o.engram_graft.empty()) {
+      const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      const auto l1_plan = engram_graft::load_layer1_plan(l1_json);
+      auto store = std::make_shared<engram_graft::GraftRowStore>(l1_plan, engram_graft::default_graft_cache_config());
+      const std::string store_desc = store->describe();
+      auto hasher = std::make_shared<engram_graft::Layer1Hasher>(l1_plan);
+      auto donor_tok = engram_graft::load_donor_tokenizer(engram_graft::resolve_donor_tokenizer_dir(o.engram_tables));
+      eo.engram_graft_path = o.engram_graft;
+      eo.engram_tables_dir = o.engram_tables;
+      eo.engram_graft_sha256 = ad.meta.adapter_sha256;
+      eo.engram_graft_alpha = static_cast<float>(o.engram_graft_alpha);
+      eo.engram_graft_tau = ad.meta.tau;
+      std::vector<sycl::queue *> gqs;
+      gqs.reserve(static_cast<size_t>(o.tp));
+      for (int c = 0; c < o.tp; ++c) gqs.push_back(&fab_->compute(static_cast<size_t>(c)));
+      const int graft_max_rows = std::min(
+          kernels::kMaxShape,
+          std::max({64, o.drafter_tree_wide + 1, step_rows_env(), eo.copy_lookup ? 128 : 64}));
+      engram_layer_ = std::make_unique<engram_graft::GraftLayer>(
+          gqs, ad, std::move(store), std::move(hasher),
+          graft_max_rows, /*hc_streams=*/1,
+          static_cast<float>(o.engram_graft_alpha), /*tau_override=*/-1.0f,
+          engram_graft::StreamLayout::Planar, std::move(donor_tok));
+      std::fprintf(stderr,
+                   "server: muse Layer-1 Engram graft loaded (%s, sha256=%.12s, alpha=%.3f, tau=%.4f, TP%d GPU %.1f MiB, %s)\n",
+                   o.engram_graft.c_str(), ad.meta.adapter_sha256.c_str(), o.engram_graft_alpha,
+                   static_cast<double>(ad.meta.tau), o.tp,
+                   static_cast<double>(engram_layer_->device_bytes()) / 1048576.0, store_desc.c_str());
+    }
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
+    if (engram_layer_) model_->set_engram_graft(engram_layer_.get());
     if (eo.snapshots > 0)
       std::fprintf(stderr,
                    "server: prefix cache on: up to %d snapshots of %.1f MiB in host RAM (sliding + drafter KV rings, 0.000 GiB VRAM), mark from %d tokens\n",
@@ -142,12 +207,28 @@ class Backend final : public serve::Backend {
                    pack_dir.c_str(), vst.load_seconds);
     }
   }
+  ~Backend() override {
+    if (model_) model_->set_engram_graft(nullptr);
+    media_hook_.reset();
+    vision_store_.reset();
+    model_.reset();
+    engram_layer_.reset();
+  }
   core::StepModel &step_model() override { return *model_; }
   int64_t vocab() const override { return model_->vocab(); }
-  double prefill_part_ms() const override { return 0.0; }
+  // XEN_MUSE_PARTS=1: split prompt calls of about XEN_MUSE_PART_MS (default 90, qwen38's four-card value) while others decode
+  // (EngineModel::prefill_begin); --prefill-part-ms overrides. Off: 0 (no split calls).
+  double prefill_part_ms() const override {
+    const char *pe = std::getenv("XEN_MUSE_PARTS");
+    if (!pe || std::atoi(pe) <= 0) return 0.0;
+    const char *pm = std::getenv("XEN_MUSE_PART_MS");
+    const double v = pm ? std::atof(pm) : 90.0;
+    return v > 0 ? v : 90.0;
+  }
   server::MediaHook *media() override { return media_hook_.get(); }
   std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
-  void start(core::BatchEngine &engine, const text::Tokenizer &, bool warm) override {
+  void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warm) override {
+    if (engram_layer_) engram_layer_->bind_recipient_tokenizer(&tok);
     engine.set_warmup_pending(true);
     if (warm) {
       core::WarmRequest r;
@@ -163,6 +244,7 @@ class Backend final : public serve::Backend {
  private:
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
+  std::unique_ptr<engram_graft::GraftLayer> engram_layer_;
   std::unique_ptr<EngineModel> model_;
   std::unique_ptr<MuseVisionStore> vision_store_;
   std::unique_ptr<MuseMediaHook> media_hook_;
@@ -179,6 +261,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.seqs = o.slots;
   p.kv_bytes = o.kv == "bf16" ? 2 : 1;
   p.kv_v4 = o.kv == "int4";
+  p.force_col_split = muse_needs_col_split(o);
   const model::Budget b = arch->budget(ck, p);
   serve::MemPlan m;
   m.arch = "muse";

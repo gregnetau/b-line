@@ -47,6 +47,7 @@ class Head {
     bf16 *xn = nullptr;       // [kRows][hidden] the final norm's output
     float *logits = nullptr;  // [kRows][vocab / cards]
     int32_t *tokens = nullptr;
+    float *max_vals = nullptr;
     void *scratch = nullptr;
     kernels::PickWire wire;
     void *sel_scratch = nullptr;  // head_select_tiles' keys (rescore)
@@ -87,6 +88,7 @@ class Head {
                   const PrePick &before_pick = {});
   void wait();
   std::vector<int32_t> tokens(int card, int rows);
+  void tokens_and_maxes(int card, int rows, std::vector<int32_t> &toks, std::vector<float> &maxes);
   // The lm_head the step runs (throws when the rows it needs are not loaded); tiles 1..kHeadTilesMax.
   void set_mode(HeadMode m, int tiles = kHeadTilesDefault);
   HeadMode mode() const { return mode_; }

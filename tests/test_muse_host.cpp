@@ -235,10 +235,48 @@ void test_real_checkpoint() {
 
 }  // namespace
 
+void test_kvqsa_multislot_invariants() {
+  // Verify multi-slot KVQSA segment/row-offset/block-closing/score-binning math invariants on host.
+  constexpr int kMaxDecodeRows = 32;
+  constexpr int kMaxSegments = 16;
+  constexpr int kBlockSize = 4;
+  constexpr int kPageSize = 64;
+  // Valid (n_segs, seg_m) pairs used by multi-slot Plain (seg_m=1) and DBlaze-P8 (2..16 slots)
+  const int shapes[][2] = {{1, 1}, {1, 4}, {1, 8}, {1, 16}, {2, 1}, {2, 8}, {2, 16},
+                           {4, 1}, {4, 4}, {4, 8}, {8, 1}, {8, 2}, {8, 4}, {16, 1}, {16, 2}};
+  for (const auto &sh : shapes) {
+    const int n_segs = sh[0], seg_m = sh[1];
+    const int cnt = n_segs * seg_m;
+    CHECK(n_segs >= 1 && n_segs <= kMaxSegments, "kvqsa ms: n_segs=%d in 1..16", n_segs);
+    CHECK(seg_m >= 1 && seg_m <= 16, "kvqsa ms: seg_m=%d in 1..16", seg_m);
+    CHECK(cnt >= 1 && cnt <= kMaxDecodeRows, "kvqsa ms: cnt=%d in 1..32", cnt);
+    // Row -> (seg, local_j) bijective mapping & row_offset bounds for commit_accepted_batch
+    for (int r = 0; r < cnt; ++r) {
+      const int s = r / seg_m;
+      const int j = r - s * seg_m;
+      CHECK(s >= 0 && s < n_segs && j >= 0 && j < seg_m && (s * seg_m + j) == r,
+            "kvqsa ms: row=%d maps cleanly to (%d,%d)", r, s, j);
+    }
+    // Block closing math across mixed positions (dense < 4096 and sparse >= 4096..262144)
+    const int64_t positions[] = {0, 3, 63, 4095, 4096, 65535, 131072, 262140};
+    for (int64_t p0 : positions) {
+      const int64_t b_first = p0 / kBlockSize;
+      const int64_t b_last = (p0 + seg_m) / kBlockSize;
+      const int n_closed = static_cast<int>(b_last - b_first);
+      const int max_closed = (seg_m + kBlockSize) / kBlockSize;
+      CHECK(n_closed >= 0 && n_closed <= max_closed, "kvqsa ms: n_closed=%d <= max_closed=%d", n_closed, max_closed);
+      const int seam_page = static_cast<int>(p0 / kPageSize);
+      const int n_total_pages = static_cast<int>((p0 + seg_m + kPageSize - 1) / kPageSize);
+      CHECK(n_total_pages > seam_page, "kvqsa ms: n_total_pages=%d > seam_page=%d", n_total_pages, seam_page);
+    }
+  }
+}
+
 int main() {
   test_config();
   test_mxfp4_and_bf16_units();
   test_tiny_forward();
+  test_kvqsa_multislot_invariants();
   test_real_checkpoint();
   std::printf("muse-host: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

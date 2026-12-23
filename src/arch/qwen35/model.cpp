@@ -4628,6 +4628,25 @@ bool Model::sample_gpu(int rows, const core::StepModel::GpuSampleReq *reqs, int3
   if (!gpu_sampler_ || rows < 1 || rows > head_->rows()) return false;
   std::vector<const float *> lg(cards_.size());
   for (size_t c = 0; c < cards_.size(); ++c) lg[c] = head_->card(static_cast<int>(c)).logits;
+  static const bool use_cached_rmax = [] {
+    const char *e = std::getenv("XEN_QWEN35_CACHED_RMAX");
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0;
+  }();
+  if (use_cached_rmax && rows <= kernels::kPickMaxRows) {
+    std::vector<int32_t> picks;
+    std::vector<float> rmax;
+    head_->tokens_and_maxes(0, rows, picks, rmax);
+    bool ok = true;
+    for (int r = 0; r < rows; ++r) {
+      if (!std::isfinite(rmax[static_cast<size_t>(r)]) || picks[static_cast<size_t>(r)] < 0) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok)
+      return gpu_sampler_->sample(lg, head_->vocab_per_card(), rows, reqs, rmax.data(), picks.data(), out, /*round_bf16=*/true);
+  }
   return gpu_sampler_->sample(lg, head_->vocab_per_card(), rows, reqs, nullptr, nullptr, out, /*round_bf16=*/true);
 }
 

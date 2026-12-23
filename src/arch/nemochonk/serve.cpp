@@ -11,6 +11,10 @@
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/arch/nemochonk/vision.hpp"
+#include "engram_graft/graft_adapter.hpp"
+#include "engram_graft/graft_plan.hpp"
+#include "xenithium/engram_graft/graft_layer.hpp"
+#include "xenithium/kernels/rows.hpp"
 #include <cstdio>
 #include <filesystem>
 #include "gdp.hpp"
@@ -53,6 +57,26 @@ void check(const serve::Options &o) {
     if (o.lookup)
       throw serve::OptionError("NemoChonk DBlaze-2 drafter requires --lookup 0");
   }
+  if (!o.engram_graft.empty()) {
+    try {
+      const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      (void)engram_graft::load_layer1_plan(l1_json);
+      if (ad.meta.insertion_layer != 1)
+        throw serve::OptionError("NemoChonk --engram-graft requires insertion_layer == 1 (got " +
+                                 std::to_string(ad.meta.insertion_layer) + ")");
+      if (ad.meta.d_model != 3072)
+        throw serve::OptionError("NemoChonk --engram-graft d_model mismatch (expected 3072, got " +
+                                 std::to_string(ad.meta.d_model) + ")");
+      if (ad.meta.mhc_target_stream < 0 || ad.meta.mhc_target_stream >= 3)
+        throw serve::OptionError("NemoChonk --engram-graft requires valid mhc_target_stream in 0..2");
+      (void)engram_graft::resolve_donor_tokenizer_dir(o.engram_tables);
+    } catch (const serve::OptionError &) {
+      throw;
+    } catch (const std::exception &e) {
+      throw serve::OptionError(std::string("NemoChonk --engram-graft invalid: ") + e.what());
+    }
+  }
 }
 int64_t vision_pixels(const serve::Options &o) {
   return o.vision_max_pixels > 0 ? o.vision_max_pixels : int64_t(1540) * 1540;
@@ -63,8 +87,18 @@ double vision_gib(const serve::Options &o) {
     return 0.0;
   return 1.75 + double(PixtralConfig{}.scratch_bytes(vision_pixels(o))) / 1073741824.;
 }
+// Per-card VRAM reserved for the Layer-1 Engram graft (replicated packed BF16 weights + XMX staging).
+double engram_graft_gib(const serve::Options &o) {
+  if (o.engram_graft.empty())
+    return 0.0;
+  std::error_code ec;
+  const auto sz = std::filesystem::file_size(o.engram_graft, ec);
+  const double bytes = (!ec && sz > 0) ? (double(sz) + 24.0 * 1048576.0) : (180.0 * 1048576.0);
+  return std::max(0.16, bytes / 1073741824.0);
+}
 class Backend final : public serve::Backend {
   ::xenithium::nemochonk::Model model_;
+  std::unique_ptr<engram_graft::GraftLayer> engram_layer_;
   std::unique_ptr<PixtralVisionStore> vision_store_;
   std::unique_ptr<PixtralMediaHook> media_hook_;
 
@@ -89,7 +123,39 @@ public:
                resolve_mtp_dir(o, true),
                resolve_mtp_dir(o, true).empty() ? 0 : o.mtp_depth,
                parse_kv(o.kv), o.prefill_chunk, o.slots, o.copy_lookup != 0, o.tp, make_dflash_params(o),
-               std::max(0.5, o.reserve_gib), vision_gib(o)) {
+               std::max(0.5, o.reserve_gib) + engram_graft_gib(o), vision_gib(o)) {
+    if (!o.engram_graft.empty()) {
+      const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      const auto l1_plan = engram_graft::load_layer1_plan(l1_json);
+      auto store = std::make_shared<engram_graft::GraftRowStore>(l1_plan, engram_graft::default_graft_cache_config());
+      const std::string store_desc = store->describe();
+      auto hasher = std::make_shared<engram_graft::Layer1Hasher>(l1_plan);
+      auto donor_tok = engram_graft::load_donor_tokenizer(engram_graft::resolve_donor_tokenizer_dir(o.engram_tables));
+      const std::vector<sycl::queue *> gqs = model_.card_queues();
+      if (!gqs.empty()) {
+        const auto layout = model_.is_tp() ? engram_graft::StreamLayout::Planar
+                                           : engram_graft::StreamLayout::Interleaved;
+        const int graft_max_rows = std::min(
+            kernels::kMaxShape,
+            std::max({64, model_.max_rows(), o.copy_lookup ? 128 : 64}));
+        engram_layer_ = std::make_unique<engram_graft::GraftLayer>(
+            gqs, ad, std::move(store), std::move(hasher),
+            graft_max_rows, /*hc_streams=*/3,
+            static_cast<float>(o.engram_graft_alpha), /*tau_override=*/-1.0f,
+            layout, std::move(donor_tok));
+        model_.set_engram_graft(engram_layer_.get());
+      }
+      model_.set_engram_graft_spill_key(
+          ad.meta.adapter_sha256, static_cast<float>(o.engram_graft_alpha), ad.meta.tau);
+      std::fprintf(stderr,
+                   "server: nemochonk Layer-1 Engram graft loaded (%s, sha256=%.12s, stream=%d/3, layout=%s, alpha=%.3f, tau=%.4f, ranks=%zu GPU %.1f MiB, %s)\n",
+                   o.engram_graft.c_str(), ad.meta.adapter_sha256.c_str(), ad.meta.mhc_target_stream,
+                   model_.is_tp() ? "planar" : "interleaved", o.engram_graft_alpha,
+                   static_cast<double>(ad.meta.tau), gqs.size(),
+                   engram_layer_ ? static_cast<double>(engram_layer_->device_bytes()) / 1048576.0 : 0.0,
+                   store_desc.c_str());
+    }
     if (!o.kv_spill_dir.empty()) {
       const uint64_t cap = o.kv_spill_gib > 0 ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.) : 0;
       std::string err;
@@ -118,7 +184,9 @@ public:
     }
   }
   ~Backend() override {
-    // Detach & destroy GPU vision allocations BEFORE model_ destroys Card 0 SYCL queue.
+    // Detach & destroy GPU allocations BEFORE model_ destroys Card SYCL queues.
+    model_.set_engram_graft(nullptr);
+    engram_layer_.reset();
     model_.set_vision_store(nullptr);
     media_hook_.reset();
     vision_store_.reset();
@@ -141,7 +209,8 @@ public:
     }
     return result;
   }
-  void start(core::BatchEngine &engine, const text::Tokenizer &, bool warm) override {
+  void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warm) override {
+    if (engram_layer_) engram_layer_->bind_recipient_tokenizer(&tok);
     engine.set_warmup_pending(true);
     if (warm) {
       core::WarmRequest r;
@@ -201,7 +270,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     const double draft_w_gib =
         has_dflash ? (dflash_sharded_gib / double(o.tp) + 0.25) : (mtp_dir.empty() ? 0.0 : 1.72 / double(o.tp));
     p.weights_gib = base_w_gib / double(o.tp) + repl_trunk_gib + draft_w_gib +
-                    vision_gib(o);
+                    vision_gib(o) + engram_graft_gib(o);
     p.kv_gib = double(o.slots) * double(o.context) * kv_per_tok / gib +
                (mtp_dir.empty() ? 0.0 : double(o.slots) * double(o.context) * double(cache_bytes(kv_mode)) / gib);
     p.state_gib = double(o.slots) * snapshot_gib(false) / double(o.tp);

@@ -17,6 +17,10 @@ namespace xenithium::arch::nemochonk {
 class PixtralVisionStore;
 }
 
+namespace xenithium::engram_graft {
+class GraftLayer;
+}
+
 namespace xenithium::nemochonk {
 class TpStepModel;
 struct DFlashParams {
@@ -63,6 +67,7 @@ public:
 
   // Tier-2 KV+GDP spill/restore: pass "ram" (or "memory"/"host") for in-process Host-RAM swap,
   // or a filesystem path for persistent CRC32-checked NVMe spillover (model::KvSpill).
+  void set_engram_graft_spill_key(const std::string &adapter_sha256, float alpha, float tau);
   bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err = nullptr);
   bool spill_on() const override;
   bool spill_ephemeral() const override;
@@ -86,7 +91,10 @@ public:
   int draft_depth(int sequences) const override;
   void set_depth(int depth);
   void set_vision_store(const arch::nemochonk::PixtralVisionStore *store);
+  void set_engram_graft(engram_graft::GraftLayer *graft);
   sycl::queue *card0_queue();
+  std::vector<sycl::queue *> card_queues();
+  bool is_tp() const { return tp_impl != nullptr; }
   double draft_seconds() const;
   bool has_dflash() const;
   double dflash_draft_ms() const;

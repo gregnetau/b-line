@@ -2,6 +2,8 @@
 // NemoChonk Nano Preview, fixed text checkpoint. One sequence, two cards with
 // contiguous layer ownership. No CPU attention, hidden host experts or P2P requirement.
 #include "xenithium/arch/nemochonk/model.hpp"
+#include "engram_graft/graft_adapter.hpp"
+#include "xenithium/engram_graft/graft_layer.hpp"
 #include "tp_model.hpp"
 #include "xenithium/arch/nemochonk/vision.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
@@ -1077,6 +1079,10 @@ struct Model::Impl {
     RawBuf buf;
   };
   bool spill_ram_on = false;
+  std::string engram_graft_sha256;
+  float engram_graft_alpha = 1.0f;
+  float engram_graft_tau = 0.0f;
+  engram_graft::GraftLayer *engram_graft = nullptr;
   uint64_t spill_ram_cap = 0;
   uint64_t spill_ram_bytes = 0;
   uint64_t spill_ram_evicts = 0;
@@ -1235,7 +1241,9 @@ struct Model::Impl {
     float *x = stream[card];
     const int end = (card + 1) * 20;
     set_stage_flags(card);
+    const bool graft_on = (engram_graft != nullptr && engram_graft->alpha() != 0.0f);
     auto eligible = [&](int i) {
+      if (graft_on && card == 0 && i == 0) return false;
       const auto &b = blocks[i];
       return b->gdp && (!b->moe || b->experts);
     };
@@ -1243,6 +1251,14 @@ struct Model::Impl {
     const bool allow_graphs =
         use_graphs && slot == 0 && decoding && rows >= 1 && rows <= 4 && !verify_used_host_tape;
     for (int i = card * 20; i < end;) {
+      if (graft_on && card == 0 && i == 1) {
+        if (rows <= engram_graft->max_rows()) {
+          engram_graft->apply_layer1(q, x, rows);
+        } else {
+          float *h_devs[1] = {x};
+          engram_graft->apply_prefill_tiled(h_devs, rows);
+        }
+      }
       if (!allow_graphs || !eligible(i)) {
         blocks[i++]->forward(x, slot, position, rows, phase, gdp_verify);
         continue;
@@ -1296,9 +1312,13 @@ struct Model::Impl {
   void stage_batch(int card, const int *slots, const int *positions, int n_seqs, Phase *phase) {
     float *x = stream[card];
     const int end = (card + 1) * 20;
+    const bool graft_on = (engram_graft != nullptr && engram_graft->alpha() != 0.0f);
     set_stage_flags(card);
-    for (int i = card * 20; i < end; ++i)
+    for (int i = card * 20; i < end; ++i) {
+      if (graft_on && card == 0 && i == 1)
+        engram_graft->apply_layer1(queues[0], x, n_seqs);
       blocks[i]->forward_batch(x, slots, positions, n_seqs, phase);
+    }
   }
 
   float *stream[2], *final_norm, *gpu_logits;
@@ -1478,6 +1498,7 @@ struct Model::Impl {
 
   void reset_slot(int slot) {
     ensure(slot >= 0 && slot < num_slots, "invalid slot");
+    if (engram_graft) engram_graft->reset_slot(slot);
     if (verifying && (verify_multi || verify_slot == slot)) {
       verifying = 0;
       verify_multi = false;
@@ -1749,9 +1770,10 @@ struct Model::Impl {
     int &p = slot_pos[size_t(slot)];
     ensure(n > 0 && n <= ctx - p, "context exhausted");
     place_experts(decoding);
-    if (!decoding && alternate && n > batch) {
+    if (!engram_graft && !decoding && alternate && n > batch) {
       pipeline(slot, tokens, n);
     } else if (!decoding && wide_handoff && n <= batch) {
+      if (engram_graft) engram_graft->begin_prefill_chunk(slot, tokens, n);
       auto ready = first_card(slot, tokens, p, nullptr, n, 0, false);
       PrefillTrace stats;
       stats.sync = sync_copies;
@@ -1760,9 +1782,10 @@ struct Model::Impl {
       if (trace)
         stats.report(1, p, 0);
       second_card(slot, nullptr, p, n, tokens, false, true);
-    } else if (n <= batch || serial || decoding) {
+    } else if (n <= batch || serial || decoding || engram_graft != nullptr) {
       for (int i = 0; i < n; i += batch) {
         int count = std::min(batch, n - i);
+        if (engram_graft) engram_graft->begin_prefill_chunk(slot, tokens + i, count);
         first_card(slot, tokens + i, p + i, transfer.data(), count, 0, false);
         second_card(slot, transfer.data(), p + i, count, tokens + i, false, true);
       }
@@ -1816,6 +1839,7 @@ struct Model::Impl {
       positions[size_t(r)] = slot_pos[size_t(sl)];
     }
     place_experts(true);
+    if (engram_graft) engram_graft->begin_step_batch(slots, tokens);
     auto *phase0 = profile ? &phases[0][1] : nullptr;
     const auto before0 = phase0 ? Phase::Clock::now() : Phase::Clock::time_point{};
     const auto *table = static_cast<const uint16_t *>(head->tensors.at("token_embd.weight").data);
@@ -1998,9 +2022,25 @@ void Model::set_vision_store(const arch::nemochonk::PixtralVisionStore *store) {
   if (impl->draft)
     impl->draft->vision_store = store;
 }
+void Model::set_engram_graft(engram_graft::GraftLayer *graft) {
+  if (tp_impl) { tp_impl->set_engram_graft(graft); return; }
+  if (impl->engram_graft != graft) {
+    for (auto &q : impl->queues) q.wait();
+    for (auto &r : impl->graphs)
+      for (auto &v : r)
+        for (auto &g : v) g.reset();
+  }
+  impl->engram_graft = graft;
+  if (graft) graft->init_slots(impl->num_slots, static_cast<int>(impl->cache.size()));
+}
 sycl::queue *Model::card0_queue() {
   if (tp_impl) return tp_impl->card0_queue();
   return impl->queues.empty() ? nullptr : &impl->queues[0];
+}
+std::vector<sycl::queue *> Model::card_queues() {
+  if (tp_impl) return tp_impl->card_queues();
+  if (impl->queues.empty()) return {};
+  return {&impl->queues[0]};
 }
 bool Model::verifies_trees(std::span<const int> slots, std::span<const int> rows) const {
   if (tp_impl) return tp_impl->verifies_trees(slots, rows);
@@ -2089,6 +2129,12 @@ void Model::verify(const std::vector<SpecSeg> &segments) {
   }
 
   const bool gdp_verify = !use_host_tape;
+  if (m.engram_graft) {
+    const int seg_slot_arr[1] = {s.slot};
+    const int seg_len_arr[1] = {s.rows};
+    const int *seg_parent_arr[1] = {s.parent};
+    m.engram_graft->begin_verify_segments(seg_slot_arr, seg_len_arr, s.tokens, seg_parent_arr);
+  }
   if (m.device_verify) {
     auto ready = m.first_card(s.slot, s.tokens, p0, nullptr, s.rows, 0, gdp_verify);
     m.queues[1].memcpy(m.stream[1], m.stream[0], size_t(s.rows) * sizeof(Impl::Streams), ready);
@@ -2164,6 +2210,7 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
       }
       if (m.depth)
         m.queues[1].memcpy(m.draft->slot_hist(slot), src, dim * sizeof(float));
+      if (m.engram_graft) m.engram_graft->begin_prefill_chunk(slot, m.verify_inputs.data(), a.n);
       m.first_card(slot, m.verify_inputs.data(), p0, m.transfer.data(), a.n, 0, false);
       m.second_card(slot, m.transfer.data(), p0, a.n, m.verify_inputs.data(), false, false);
     } else {
@@ -2173,7 +2220,10 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
         else
           b->att->rewind(slot, p0 + a.n);
       }
+      if (m.engram_graft) m.engram_graft->commit_verify(slot, a.n - 1);
     }
+  } else if (m.engram_graft) {
+    m.engram_graft->commit_verify(slot, a.n - 1);
   }
   if (m.depth)
     m.draft->prime(slot, p0, m.verify_inputs.data(), a.n);
@@ -2227,6 +2277,7 @@ int Model::snap_save(int slot) {
     for (auto &q : impl->queues)
       q.wait_and_throw();
     snap.pos = impl->slot_pos[size_t(slot)];
+    if (impl->engram_graft) impl->engram_graft->snap_save(slot, id);
     return id;
   }
   return -1;
@@ -2252,6 +2303,7 @@ void Model::snap_restore(int slot, int id) {
   for (auto &q : impl->queues)
     q.wait_and_throw();
   impl->slot_pos[size_t(slot)] = snap.pos;
+  if (impl->engram_graft) impl->engram_graft->snap_restore(slot, id);
   impl->verifying = 0;
   impl->verify_multi = false;
   impl->verify_slots.clear();
@@ -2286,6 +2338,7 @@ void Model::snap_fork(int dst, int src, int id) {
   for (auto &q : impl->queues)
     q.wait_and_throw();
   impl->slot_pos[size_t(dst)] = snap.pos;
+  if (impl->engram_graft) impl->engram_graft->snap_fork(dst, id);
   impl->verifying = 0;
   impl->verify_multi = false;
   impl->verify_slots.clear();
@@ -2297,6 +2350,7 @@ void Model::snap_free(int id) {
   if (tp_impl) { tp_impl->snap_free(id); return; }
   ensure(id >= 0 && id < snap_capacity(), "invalid snapshot id");
   impl->cache[size_t(id)].pos = 0;
+  if (impl->engram_graft) impl->engram_graft->snap_free(id);
 }
 
 int64_t Model::kv_fill_tokens() const {
@@ -2312,6 +2366,16 @@ void Model::kv_release(int slot) {
   if (slot < 0 || slot >= impl->num_slots)
     return;
   impl->reset_slot(slot);
+}
+
+void Model::set_engram_graft_spill_key(const std::string &adapter_sha256, float alpha, float tau) {
+  if (tp_impl) {
+    tp_impl->set_engram_graft_spill_key(adapter_sha256, alpha, tau);
+    return;
+  }
+  impl->engram_graft_sha256 = adapter_sha256;
+  impl->engram_graft_alpha = alpha;
+  impl->engram_graft_tau = tau;
 }
 
 bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) {
@@ -2353,7 +2417,8 @@ uint64_t Model::spill_model_tag() const {
   h ^= uint64_t(impl->kv_mode) * 0x9E3779B97F4A7C15ull;
   h ^= uint64_t(impl->ctx) * 0xBF58476D1CE4E5B9ull;
   h ^= uint64_t(impl->depth > 0 ? 1u : 0u) * 0x94D049BB133111EBull;
-  return h;
+  return engram_graft::combine_spill_tag(
+      h, impl->engram_graft_sha256, impl->engram_graft_alpha, impl->engram_graft_tau);
 }
 
 void Model::spill_clear() {
@@ -2644,6 +2709,7 @@ bool Model::snap_restore_disk(int slot, uint64_t key) {
     for (auto &q : impl->queues)
       q.wait_and_throw();
     impl->slot_pos[size_t(slot)] = hdr.pos;
+    if (impl->engram_graft) impl->engram_graft->reset_slot(slot);
     impl->verifying = 0;
     impl->verify_multi = false;
     impl->verify_slots.clear();

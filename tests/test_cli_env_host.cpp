@@ -22,7 +22,7 @@ int parse_line(const std::vector<const char *> &args, xenithium::serve::Options 
   return xenithium::server_cli::parse(static_cast<int>(argv.size()), argv.data(), o);
 }
 void clear_env() {
-  for (const char *k : {"XEN_DRAFTER_CUT", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS", "XEN_MAX_OUTPUT_TOKENS"})
+  for (const char *k : {"XEN_DRAFTER_CUT", "XEN_DRAFTER_FEAT_TAP", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS", "XEN_MAX_OUTPUT_TOKENS"})
     unsetenv(k);
 }
 }  // namespace
@@ -36,7 +36,7 @@ int main() {
            "defaults unchanged when env is unset");
   }
   // Empty env vars keep defaults
-  for (const char *k : {"XEN_DRAFTER_CUT", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS", "XEN_MAX_OUTPUT_TOKENS"})
+  for (const char *k : {"XEN_DRAFTER_CUT", "XEN_DRAFTER_FEAT_TAP", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS", "XEN_MAX_OUTPUT_TOKENS"})
     setenv(k, "", 1);
   {
     xenithium::serve::Options o;
@@ -111,6 +111,54 @@ int main() {
            std::string("invalid --max-output-tokens ") + v + " exits 2");
   }
 
+  // Explicit tracking for --drafter-feat-tap / XEN_DRAFTER_FEAT_TAP
+  {
+    clear_env();
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp"}, o) == -1 && o.drafter_feat_tap == 0 && !o.drafter_feat_tap_explicit,
+           "drafter_feat_tap unset leaves drafter_feat_tap_explicit=false");
+  }
+  {
+    clear_env();
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--drafter-feat-tap", "0"}, o) == -1 && o.drafter_feat_tap == 0 && o.drafter_feat_tap_explicit,
+           "explicit --drafter-feat-tap 0 sets drafter_feat_tap_explicit=true");
+  }
+  {
+    clear_env();
+    setenv("XEN_DRAFTER_FEAT_TAP", "0", 1);
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp"}, o) == -1 && o.drafter_feat_tap == 0 && o.drafter_feat_tap_explicit,
+           "XEN_DRAFTER_FEAT_TAP=0 sets drafter_feat_tap_explicit=true");
+  }
+  {
+    clear_env();
+    setenv("XEN_DRAFTER_FEAT_TAP", "1", 1);
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp"}, o) == -1 && o.drafter_feat_tap == 1 && o.drafter_feat_tap_explicit,
+           "XEN_DRAFTER_FEAT_TAP=1 sets drafter_feat_tap=1 and drafter_feat_tap_explicit=true");
+  }
+  {
+    clear_env();
+    setenv("XEN_DRAFTER_FEAT_TAP", "", 1);
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp"}, o) == -1 && o.drafter_feat_tap == 0 && !o.drafter_feat_tap_explicit,
+           "empty XEN_DRAFTER_FEAT_TAP leaves drafter_feat_tap_explicit=false");
+  }
+  {
+    clear_env();
+    setenv("XEN_DRAFTER_FEAT_TAP", "2", 1);
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp"}, o) == 2 && !o.drafter_feat_tap_explicit,
+           "invalid XEN_DRAFTER_FEAT_TAP=2 exits 2 and does not set drafter_feat_tap_explicit");
+  }
+  {
+    clear_env();
+    setenv("XEN_DRAFTER_FEAT_TAP", "1", 1);
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--drafter-feat-tap", "0"}, o) == -1 && o.drafter_feat_tap == 0 && o.drafter_feat_tap_explicit,
+           "CLI --drafter-feat-tap 0 overrides XEN_DRAFTER_FEAT_TAP=1");
+  }
   clear_env();
   std::printf("%s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
   return g_failures ? 1 : 0;

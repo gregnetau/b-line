@@ -4,6 +4,8 @@
 // + Full-Model SYCL Step Graphs + HeadCands T=64 + Dual INT4-g128 / Native MXFP4).
 
 #include "tp_model.hpp"
+#include "engram_graft/graft_adapter.hpp"
+#include "xenithium/engram_graft/graft_layer.hpp"
 #include "gpu_sample.hpp"
 #include "multislot_draft.hpp"
 #include "tree_ref.hpp"
@@ -5777,11 +5779,12 @@ class TpModel final : public TpStepModel {
   using StepExec =
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
   struct GraphEntry {
+    std::vector<StepExec> exec_l0;
     std::vector<StepExec> exec;
     uint32_t par_delta = 0;
   };
   using GraphKey = std::tuple<int, int, int, int, uint32_t>;
-  // Multi-slot verify SYCL graph key: (slot_rows_sig, sparse_mask, idx_bucket, (need_tape<<1)|(parity&1))
+  // Multi-slot verify SYCL graph key: (slot_rows_sig, sparse_mask, idx_bucket, (graft_on<<2)|(need_tape<<1)|(parity&1))
   using MultiGraphKey = std::tuple<uint64_t, uint8_t, int, uint8_t>;
 
   struct Snapshot {
@@ -5901,6 +5904,7 @@ class TpModel final : public TpStepModel {
   std::vector<uint16_t> emb_table_owned_;
   const uint16_t *emb_table_ = nullptr;
   const arch::nemochonk::PixtralVisionStore *vision_store_ = nullptr;
+  engram_graft::GraftLayer *engram_graft_ = nullptr;
   uint16_t *emb_host_pinned_ = nullptr; // Fabric host-pinned [batch_][kDim]
   int32_t *pos_host_pinned_ = nullptr;  // Fabric host-pinned [4]
   std::deque<CardState> cs_;
@@ -5963,6 +5967,9 @@ class TpModel final : public TpStepModel {
   bool spill_ram_on_ = false;
   std::string spill_dir_;
   std::string model_dir_; // names the pack in spill_tag_ (PR #82)
+  std::string engram_graft_sha256_;
+  float engram_graft_alpha_ = 1.0f;
+  float engram_graft_tau_ = 0.0f;
   uint64_t spill_cap_ = 0;
   uint64_t spill_used_ = 0;
   uint64_t spill_evict_ = 0;
@@ -7070,17 +7077,35 @@ class TpModel final : public TpStepModel {
   }
 
   void run_all_blocks_core(int slot, int pos, int rows, bool prefill, bool graph_mode, int idx_bucket, bool run_head,
-                           int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint8_t sparse_mask = 0) {
+                           int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint8_t sparse_mask = 0,
+                           int layer_lo = 0, int layer_hi = 40) {
     in_graph_ = graph_mode;
-    if (graph_mode) {
+    if (graph_mode && layer_lo == 0) {
       for (int c = 0; c < C_; ++c)
         k_unpack_emb(*cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].emb_d,
                      cs_[static_cast<size_t>(c)].streams, rows);
     }
     bool head_pre_read = false;
     const bool capture_mtp_h = has_mtp_ && (depth_ > 0) && (rows <= batch_);
-    for (int i = 0; i < 40; ++i) {
-      const bool pre_read_done = (i > 0);
+    const bool graft_on = (engram_graft_ != nullptr && engram_graft_->alpha() != 0.0f);
+    for (int i = layer_lo; i < layer_hi; ++i) {
+      if (graft_on && i == 1) {
+        if (graph_mode) {
+          for (int c = 0; c < C_; ++c)
+            engram_graft_->apply_layer1_device(c, *cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].streams,
+                                               rows);
+        } else if (rows <= engram_graft_->max_rows()) {
+          engram_graft_->upload_staged_all(rows);
+          for (int c = 0; c < C_; ++c)
+            engram_graft_->apply_layer1_device(c, *cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].streams,
+                                               rows);
+        } else {
+          std::vector<float *> h_devs(static_cast<size_t>(C_));
+          for (int c = 0; c < C_; ++c) h_devs[static_cast<size_t>(c)] = cs_[static_cast<size_t>(c)].streams;
+          engram_graft_->apply_prefill_tiled(h_devs, rows);
+        }
+      }
+      const bool pre_read_done = (i > layer_lo) && !(graft_on && i == 1);
       for (int c = 0; c < C_; ++c) {
         if (smap)
           submit_card_block_multi(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)],
@@ -7092,8 +7117,9 @@ class TpModel final : public TpStepModel {
       const bool has_ffn = cs_[0].blocks[static_cast<size_t>(i)].has_ffn;
       const bool is_moe = cs_[0].blocks[static_cast<size_t>(i)].is_moe;
       const bool has_next = (i + 1 < 40);
-      const bool next_is_moe = has_next && cs_[0].blocks[static_cast<size_t>(i + 1)].is_moe;
-      const bool fuse_head_here = (!has_next && run_head && head_row_off < 0 && rows <= max_head_rows_);
+      const bool fuse_next = has_next && (i + 1 < layer_hi) && !(graft_on && i == 0);
+      const bool next_is_moe = fuse_next && cs_[0].blocks[static_cast<size_t>(i + 1)].is_moe;
+      const bool fuse_head_here = (!has_next && i + 1 == layer_hi && run_head && head_row_off < 0 && rows <= max_head_rows_);
       const bool do_overlap_moe =
           (has_ffn && is_moe && prefill && !graph_mode && bulk_ar_on_ && overlap_ar_on_ && C_ == 2 && wire_i8_ &&
            rows >= 256 && rows <= bulk_max_rows_ && cs_[0].blocks[static_cast<size_t>(i)].exp_up.iq_fmt != 1 &&
@@ -7115,6 +7141,7 @@ class TpModel final : public TpStepModel {
           auto &b = S.blocks[static_cast<size_t>(i)];
           k_write_streams_bf16_and_read_bf16(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, b.hc_ffn_read,
                                              b.ffn_norm, S.x_bf16, rows);
+
         }
         if (prof_) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.streams += t1 - t_ar; t_ar = t1; }
 
@@ -7152,7 +7179,7 @@ class TpModel final : public TpStepModel {
           if (has_ffn) {
             k_write_streams_bf16_and_read_bf16(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, b.hc_ffn_read,
                                                b.ffn_norm, S.x_bf16, rows);
-          } else if (has_next) {
+          } else if (fuse_next) {
             auto &nb = S.blocks[static_cast<size_t>(i + 1)];
             float *nx_f32 = nb.is_dsa ? S.x : nullptr;
             float *ns_f32 = router_bf16_ ? nullptr : S.skip;
@@ -7202,7 +7229,7 @@ class TpModel final : public TpStepModel {
         auto &S = cs_[static_cast<size_t>(c)];
         auto &b = S.blocks[static_cast<size_t>(i)];
         float *hf32 = capture_mtp_h ? mtp_work_cur(S) : nullptr;
-        if (has_next) {
+        if (fuse_next) {
           auto &nb = S.blocks[static_cast<size_t>(i + 1)];
           float *nx_f32 = nb.is_dsa ? S.x : nullptr;
           float *ns_f32 = router_bf16_ ? nullptr : S.skip;
@@ -7237,7 +7264,7 @@ class TpModel final : public TpStepModel {
             k_add_moe_and_write_streams(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed, rows);
           else
             k_write_streams_bf16(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, rows);
-          if (capture_mtp_h)
+          if (capture_mtp_h && !has_next && i + 1 == layer_hi)
             k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
         }
       }
@@ -7246,7 +7273,7 @@ class TpModel final : public TpStepModel {
     }
 
     // Mandatory Cookbook Phase 7.4 Guard: preserve post-final-norm xn for ALL rows whenever cap_on_ == true.
-    if (cap_on_) {
+    if (cap_on_ && layer_hi == 40) {
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
         k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, nullptr, S.cap_head_d, rows);
@@ -7254,7 +7281,7 @@ class TpModel final : public TpStepModel {
       cap_rows_ = rows;
     }
 
-    if (run_head) {
+    if (run_head && layer_hi == 40) {
       const int hrows = (head_row_off >= 0) ? 1 : rows;
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
@@ -9111,6 +9138,15 @@ public:
 
   // ---------- TpStepModel extensions ----------
   void set_vision_store(const arch::nemochonk::PixtralVisionStore *store) override { vision_store_ = store; }
+  void set_engram_graft(engram_graft::GraftLayer *graft) override {
+    if (engram_graft_ != graft) {
+      for (int c = 0; c < C_; ++c) cs_[static_cast<size_t>(c)].q->wait();
+      graphs_.clear();
+      multi_graphs_.clear();
+    }
+    engram_graft_ = graft;
+    if (graft) graft->init_slots(num_slots_, static_cast<int>(snaps_.size()));
+  }
   sycl::queue *card0_queue() override {
     if (!vision_q_) {
       const auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
@@ -9118,6 +9154,12 @@ public:
       vision_q_ = std::make_unique<sycl::queue>(devs[0], sycl::property::queue::in_order{});
     }
     return vision_q_.get();
+  }
+  std::vector<sycl::queue *> card_queues() override {
+    std::vector<sycl::queue *> qs;
+    qs.reserve(static_cast<size_t>(C_));
+    for (int c = 0; c < C_; ++c) qs.push_back(cs_[static_cast<size_t>(c)].q);
+    return qs;
   }
   double draft_seconds() const override { return draft_time_; }
   bool has_dflash() const override { return dflash_ != nullptr; }
@@ -9245,6 +9287,7 @@ public:
     if (slot >= 0 && slot < num_slots_) {
       slot_pos_[static_cast<size_t>(slot)] = 0;
       tree_parents_[static_cast<size_t>(slot)].clear();
+      if (engram_graft_) engram_graft_->reset_slot(slot);
     }
   }
 
@@ -9252,6 +9295,7 @@ public:
   void begin(int slot) override {
     ensure(slot >= 0 && slot < num_slots_, "invalid slot");
     tree_parents_[static_cast<size_t>(slot)].clear();
+    if (engram_graft_) engram_graft_->reset_slot(slot);
     const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
@@ -9297,6 +9341,7 @@ public:
     for (int off = 0; off < n; off += batch_) {
       const int m = std::min(batch_, n - off);
       double emb_t0 = prof_ ? prof_now_ms() : 0.0;
+      if (engram_graft_) engram_graft_->begin_prefill_chunk(slot, tokens + off, m);
       stage_tokens_host(tokens + off, m);
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
@@ -9347,6 +9392,7 @@ public:
     // Fast path: single active slot, no MTP/DBlaze/capture -> per-slot keyed full-model SYCL step graph!
     if (n_seqs == 1 && !has_mtp_ && !dflash_ && !cap_on_) {
       const int s0 = slots[0];
+      if (engram_graft_) engram_graft_->begin_step_batch(slots, tokens);
       stage_tokens_host(tokens, 1);
       const int32_t cur_pos = slot_pos_[static_cast<size_t>(s0)];
       const int sparse = cur_pos >= kDsaTop ? 1 : 0;
@@ -9359,23 +9405,46 @@ public:
       }
       bool replayed = false;
       if (graphs_on_) {
-        const GraphKey gkey{s0, 1, sparse, bucket, parity_ & 1u};
+        const bool graft_on = (engram_graft_ != nullptr && engram_graft_->alpha() != 0.0f);
+        const GraphKey gkey{s0, 1, sparse, bucket, (graft_on ? 2u : 0u) | (parity_ & 1u)};
         auto git = graphs_.find(gkey);
         if (git == graphs_.end()) {
           namespace sx = sycl::ext::oneapi::experimental;
           const uint32_t par0 = parity_;
+          std::vector<sx::command_graph<sx::graph_state::modifiable>> gs0;
           std::vector<sx::command_graph<sx::graph_state::modifiable>> gs;
+          if (graft_on) {
+            for (int c = 0; c < C_; ++c)
+              gs0.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(), cs_[static_cast<size_t>(c)].q->get_device());
+          }
           for (int c = 0; c < C_; ++c)
             gs.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(), cs_[static_cast<size_t>(c)].q->get_device());
           bool ok = false;
           try {
-            for (int c = 0; c < C_; ++c)
-              gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
-            run_all_blocks_core(s0, cur_pos, 1, false, true, bucket, true, -1, false, nullptr);
-            for (int c = 0; c < C_; ++c)
-              gs[static_cast<size_t>(c)].end_recording();
+            if (graft_on) {
+              for (int c = 0; c < C_; ++c)
+                gs0[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+              run_all_blocks_core(s0, cur_pos, 1, false, true, bucket, false, -1, false, nullptr, 0, 0, 1);
+              for (int c = 0; c < C_; ++c)
+                gs0[static_cast<size_t>(c)].end_recording();
+              for (int c = 0; c < C_; ++c)
+                gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+              run_all_blocks_core(s0, cur_pos, 1, false, true, bucket, true, -1, false, nullptr, 0, 1, 40);
+              for (int c = 0; c < C_; ++c)
+                gs[static_cast<size_t>(c)].end_recording();
+            } else {
+              for (int c = 0; c < C_; ++c)
+                gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+              run_all_blocks_core(s0, cur_pos, 1, false, true, bucket, true, -1, false, nullptr);
+              for (int c = 0; c < C_; ++c)
+                gs[static_cast<size_t>(c)].end_recording();
+            }
             GraphEntry ent;
             ent.par_delta = parity_ - par0;
+            if (graft_on) {
+              for (int c = 0; c < C_; ++c)
+                ent.exec_l0.push_back(gs0[static_cast<size_t>(c)].finalize());
+            }
             for (int c = 0; c < C_; ++c)
               ent.exec.push_back(gs[static_cast<size_t>(c)].finalize());
             parity_ = par0;
@@ -9387,24 +9456,33 @@ public:
             ok = true;
             if (!graphs_logged_) {
               graphs_logged_ = true;
-              std::fprintf(stderr, "NemoChonk TP%d v1.4.4: SYCL step graph recorded (slot=%d sparse=%d bucket=%d)\n",
-                           C_, s0, sparse, bucket);
+              std::fprintf(stderr, "NemoChonk TP%d v1.5.0-rc1: SYCL step graph recorded (slot=%d sparse=%d bucket=%d graft=%d)\n",
+                           C_, s0, sparse, bucket, static_cast<int>(graft_on));
             }
           } catch (const std::exception &ex) {
-            for (int c = 0; c < C_; ++c) {
-              try { gs[static_cast<size_t>(c)].end_recording(); } catch (...) {}
-            }
+            for (auto &g : gs0) { try { g.end_recording(); } catch (...) {} }
+            for (auto &g : gs) { try { g.end_recording(); } catch (...) {} }
             parity_ = par0;
             graphs_on_ = false;
             std::fprintf(stderr, "NemoChonk TP%d: SYCL step graph unavailable (%s), running eager\n", C_, ex.what());
           }
           if (ok) {
+            if (graft_on) {
+              for (int c = 0; c < C_; ++c)
+                cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
+              engram_graft_->upload_staged_all(1);
+            }
             for (int c = 0; c < C_; ++c)
               cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
             parity_ += git->second.par_delta;
             replayed = true;
           }
         } else {
+          if (graft_on) {
+            for (int c = 0; c < C_; ++c)
+              cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
+            engram_graft_->upload_staged_all(1);
+          }
           for (int c = 0; c < C_; ++c)
             cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
           parity_ += git->second.par_delta;
@@ -9428,6 +9506,7 @@ public:
     }
 
     // Batched multi-slot (or MTP-enabled single-slot) decode
+    if (engram_graft_) engram_graft_->begin_step_batch(slots, tokens);
     stage_tokens_host(tokens, n_seqs);
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
@@ -9585,8 +9664,13 @@ public:
           bucket = std::max(bucket, idx_bucket_for(p0 + sr - 1, ctx_));
         }
       }
-      const bool try_graph = multi_graphs_on_ && !boundary_any && !cap_on_;
+      const bool graft_fits = (!engram_graft_ || engram_graft_->alpha() == 0.0f || total_rows <= engram_graft_->max_rows());
+      const bool try_graph = multi_graphs_on_ && !boundary_any && !cap_on_ && graft_fits;
 
+      if (engram_graft_) {
+        std::vector<const int *> seg_parents(static_cast<size_t>(n_seqs), nullptr);
+        engram_graft_->begin_verify_segments(slots_v, rows_v, toks_v.data(), seg_parents);
+      }
       stage_tokens_host(toks_v.data(), total_rows);
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
@@ -9600,27 +9684,53 @@ public:
 
       bool replayed = false;
       if (try_graph) {
+        const bool graft_on = (engram_graft_ != nullptr && engram_graft_->alpha() != 0.0f);
         const uint64_t sig = arch::nemochonk::pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
-        const uint8_t flags = static_cast<uint8_t>((need_tape ? 2u : 0u) | (parity_ & 1u));
+        const uint8_t flags = static_cast<uint8_t>((graft_on ? 4u : 0u) | (need_tape ? 2u : 0u) | (parity_ & 1u));
         const MultiGraphKey mkey{sig, sparse_mask, bucket, flags};
         auto git = multi_graphs_.find(mkey);
         if (git == multi_graphs_.end()) {
           namespace sx = sycl::ext::oneapi::experimental;
           const uint32_t par0 = parity_;
+          std::vector<sx::command_graph<sx::graph_state::modifiable>> gs0;
           std::vector<sx::command_graph<sx::graph_state::modifiable>> gs;
+          if (graft_on) {
+            for (int c = 0; c < C_; ++c)
+              gs0.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(),
+                               cs_[static_cast<size_t>(c)].q->get_device());
+          }
           for (int c = 0; c < C_; ++c)
             gs.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(),
                             cs_[static_cast<size_t>(c)].q->get_device());
           bool ok = false;
           try {
-            for (int c = 0; c < C_; ++c)
-              gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
-            run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/true, -1,
-                                need_tape, &smap, sparse_mask);
-            for (int c = 0; c < C_; ++c)
-              gs[static_cast<size_t>(c)].end_recording();
+            if (graft_on) {
+              for (int c = 0; c < C_; ++c)
+                gs0[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+              run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/false,
+                                  -1, need_tape, &smap, sparse_mask, 0, 1);
+              for (int c = 0; c < C_; ++c)
+                gs0[static_cast<size_t>(c)].end_recording();
+              for (int c = 0; c < C_; ++c)
+                gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+              run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/true,
+                                  -1, need_tape, &smap, sparse_mask, 1, 40);
+              for (int c = 0; c < C_; ++c)
+                gs[static_cast<size_t>(c)].end_recording();
+            } else {
+              for (int c = 0; c < C_; ++c)
+                gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+              run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/true,
+                                  -1, need_tape, &smap, sparse_mask);
+              for (int c = 0; c < C_; ++c)
+                gs[static_cast<size_t>(c)].end_recording();
+            }
             GraphEntry ent;
             ent.par_delta = parity_ - par0;
+            if (graft_on) {
+              for (int c = 0; c < C_; ++c)
+                ent.exec_l0.push_back(gs0[static_cast<size_t>(c)].finalize());
+            }
             for (int c = 0; c < C_; ++c)
               ent.exec.push_back(gs[static_cast<size_t>(c)].finalize());
             parity_ = par0;
@@ -9631,21 +9741,30 @@ public:
             git = multi_graphs_.emplace(mkey, std::move(ent)).first;
             ok = true;
           } catch (const std::exception &ex) {
-            for (int c = 0; c < C_; ++c) {
-              try { gs[static_cast<size_t>(c)].end_recording(); } catch (...) {}
-            }
+            for (auto &g : gs0) { try { g.end_recording(); } catch (...) {} }
+            for (auto &g : gs) { try { g.end_recording(); } catch (...) {} }
             parity_ = par0;
             multi_graphs_on_ = false;
             std::fprintf(stderr, "NemoChonk TP%d: multi-slot verify graph unavailable (%s), running eager\n",
                          C_, ex.what());
           }
           if (ok) {
+            if (graft_on) {
+              for (int c = 0; c < C_; ++c)
+                cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
+              engram_graft_->upload_staged_all(total_rows);
+            }
             for (int c = 0; c < C_; ++c)
               cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
             parity_ += git->second.par_delta;
             replayed = true;
           }
         } else {
+          if (graft_on) {
+            for (int c = 0; c < C_; ++c)
+              cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
+            engram_graft_->upload_staged_all(total_rows);
+          }
           for (int c = 0; c < C_; ++c)
             cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
           parity_ += git->second.par_delta;
@@ -9720,9 +9839,16 @@ public:
       }
     }
 
+    if (engram_graft_) {
+      const int seg_slot_arr[1] = {s.slot};
+      const int seg_len_arr[1] = {s.rows};
+      const int *seg_parent_arr[1] = {s.parent};
+      engram_graft_->begin_verify_segments(seg_slot_arr, seg_len_arr, s.tokens, seg_parent_arr);
+    }
     stage_tokens_host(s.tokens, s.rows);
     const bool boundary = (p0 < kDsaTop && p0 + s.rows > kDsaTop);
-    const bool try_graph = graphs_on_ && !verify_used_host_tape_ && !boundary;
+    const bool graft_fits = (!engram_graft_ || engram_graft_->alpha() == 0.0f || s.rows <= engram_graft_->max_rows());
+    const bool try_graph = graphs_on_ && !verify_used_host_tape_ && !boundary && graft_fits;
     const int32_t cur_pos = static_cast<int32_t>(p0);
     const int sparse = (p0 >= kDsaTop) ? 1 : 0;
     const int bucket = sparse ? idx_bucket_for(p0 + s.rows - 1, ctx_) : 0;
@@ -9745,25 +9871,50 @@ public:
     }
     bool replayed = false;
     if (try_graph) {
+      const bool graft_on = (engram_graft_ != nullptr && engram_graft_->alpha() != 0.0f);
       // Negative rows key distinguishes verify-tape graphs from plain decode graphs
-      const GraphKey gkey{s.slot, -s.rows, sparse, bucket, parity_ & 1u};
+      const GraphKey gkey{s.slot, -s.rows, sparse, bucket, (graft_on ? 2u : 0u) | (parity_ & 1u)};
       auto git = graphs_.find(gkey);
       if (git == graphs_.end()) {
         namespace sx = sycl::ext::oneapi::experimental;
         const uint32_t par0 = parity_;
+        std::vector<sx::command_graph<sx::graph_state::modifiable>> gs0;
         std::vector<sx::command_graph<sx::graph_state::modifiable>> gs;
+        if (graft_on) {
+          for (int c = 0; c < C_; ++c)
+            gs0.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(), cs_[static_cast<size_t>(c)].q->get_device());
+        }
         for (int c = 0; c < C_; ++c)
           gs.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(), cs_[static_cast<size_t>(c)].q->get_device());
         bool ok = false;
         try {
-          for (int c = 0; c < C_; ++c)
-            gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
-          run_all_blocks_core(s.slot, p0, s.rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/true, -1,
-                              /*gdp_verify_tape=*/(s.rows > 1), nullptr);
-          for (int c = 0; c < C_; ++c)
-            gs[static_cast<size_t>(c)].end_recording();
+          if (graft_on) {
+            for (int c = 0; c < C_; ++c)
+              gs0[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+            run_all_blocks_core(s.slot, p0, s.rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/false,
+                                -1, /*gdp_verify_tape=*/(s.rows > 1), nullptr, 0, 0, 1);
+            for (int c = 0; c < C_; ++c)
+              gs0[static_cast<size_t>(c)].end_recording();
+            for (int c = 0; c < C_; ++c)
+              gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+            run_all_blocks_core(s.slot, p0, s.rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/true,
+                                -1, /*gdp_verify_tape=*/(s.rows > 1), nullptr, 0, 1, 40);
+            for (int c = 0; c < C_; ++c)
+              gs[static_cast<size_t>(c)].end_recording();
+          } else {
+            for (int c = 0; c < C_; ++c)
+              gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+            run_all_blocks_core(s.slot, p0, s.rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/true,
+                                -1, /*gdp_verify_tape=*/(s.rows > 1), nullptr);
+            for (int c = 0; c < C_; ++c)
+              gs[static_cast<size_t>(c)].end_recording();
+          }
           GraphEntry ent;
           ent.par_delta = parity_ - par0;
+          if (graft_on) {
+            for (int c = 0; c < C_; ++c)
+              ent.exec_l0.push_back(gs0[static_cast<size_t>(c)].finalize());
+          }
           for (int c = 0; c < C_; ++c)
             ent.exec.push_back(gs[static_cast<size_t>(c)].finalize());
           parity_ = par0;
@@ -9773,23 +9924,32 @@ public:
           }
           git = graphs_.emplace(gkey, std::move(ent)).first;
           ok = true;
-          std::fprintf(stderr, "NemoChonk TP%d v1.4.4: verify SYCL graph recorded (slot=%d rows=%d sparse=%d bucket=%d)\n",
-                       C_, s.slot, s.rows, sparse, bucket);
+          std::fprintf(stderr, "NemoChonk TP%d v1.5.0-rc1: verify SYCL graph recorded (slot=%d rows=%d sparse=%d bucket=%d graft=%d)\n",
+                       C_, s.slot, s.rows, sparse, bucket, static_cast<int>(graft_on));
         } catch (const std::exception &ex) {
-          for (int c = 0; c < C_; ++c) {
-            try { gs[static_cast<size_t>(c)].end_recording(); } catch (...) {}
-          }
+          for (auto &g : gs0) { try { g.end_recording(); } catch (...) {} }
+          for (auto &g : gs) { try { g.end_recording(); } catch (...) {} }
           parity_ = par0;
           graphs_on_ = false;
           std::fprintf(stderr, "NemoChonk TP%d: MTP verify graph unavailable (%s), running eager\n", C_, ex.what());
         }
         if (ok) {
+          if (graft_on) {
+            for (int c = 0; c < C_; ++c)
+              cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
+            engram_graft_->upload_staged_all(s.rows);
+          }
           for (int c = 0; c < C_; ++c)
             cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
           parity_ += git->second.par_delta;
           replayed = true;
         }
       } else {
+        if (graft_on) {
+          for (int c = 0; c < C_; ++c)
+            cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
+          engram_graft_->upload_staged_all(s.rows);
+        }
         for (int c = 0; c < C_; ++c)
           cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
         parity_ += git->second.par_delta;
@@ -9874,6 +10034,7 @@ public:
         p0_done[static_cast<size_t>(k)] = slot_pos_[static_cast<size_t>(sl)];
         keep_done[static_cast<size_t>(k)] = accepted[static_cast<size_t>(k)].n;
         slot_pos_[static_cast<size_t>(sl)] = p0_done[static_cast<size_t>(k)] + keep_done[static_cast<size_t>(k)];
+        if (engram_graft_) engram_graft_->commit_verify(sl, keep_done[static_cast<size_t>(k)] - 1);
       }
       verifying_ = 0;
       verify_multi_ = false;
@@ -9993,6 +10154,7 @@ public:
         if (has_mtp_)
           S.q->memcpy(mtp_slot_hist(S, slot), copy_snap_mtp_hist_[static_cast<size_t>(c)].data(), kDim * sizeof(float)).wait_and_throw();
       }
+      if (engram_graft_) engram_graft_->begin_prefill_chunk(slot, verify_inputs_.data(), a.n);
       stage_tokens_host(verify_inputs_.data(), a.n);
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
@@ -10000,6 +10162,8 @@ public:
         k_unpack_emb(*S.q, S.emb_d, S.streams, a.n);
       }
       run_all_blocks_core(slot, p0, a.n, false, false, 0, false, -1, false, nullptr);
+    } else if (engram_graft_) {
+      engram_graft_->commit_verify(slot, leaf);
     }
     auto submit_single_rollback = [&]() {
       if (need_dev_rollback) {
@@ -10195,6 +10359,7 @@ public:
       } else {
         cs_[0].q->wait_and_throw();
       }
+      if (engram_graft_) engram_graft_->snap_save(slot, id);
       return id;
     }
     return -1;
@@ -10235,6 +10400,7 @@ public:
       S.q->wait_and_throw();
     }
     slot_pos_[static_cast<size_t>(slot)] = sn.pos;
+    if (engram_graft_) engram_graft_->snap_restore(slot, id);
     verifying_ = 0;
     verify_multi_ = false;
     verify_slots_.clear();
@@ -10277,6 +10443,7 @@ public:
       S.q->wait_and_throw();
     }
     slot_pos_[static_cast<size_t>(dst)] = pos;
+    if (engram_graft_) engram_graft_->copy_slot(dst, src);
     verifying_ = 0;
     verify_multi_ = false;
     verify_slots_.clear();
@@ -10299,6 +10466,7 @@ public:
       sn.dsa_kv.clear();
       sn.mtp_hist.clear();
       sn.mtp_kv.clear();
+      if (engram_graft_) engram_graft_->snap_free(id);
     }
   }
 
@@ -10310,6 +10478,12 @@ public:
     const size_t kv = 8 * size_t(t) * kv_bytes_per_layer_per_tok();
     const size_t mtp = has_mtp_ ? (size_t(kDim) * sizeof(float) + size_t(std::max<int64_t>(0, t - 1)) * kv_bytes_per_layer_per_tok()) : 0;
     return hdr + gdp + kv + mtp;
+  }
+
+  void set_engram_graft_spill_key(const std::string &adapter_sha256, float alpha, float tau) override {
+    engram_graft_sha256_ = adapter_sha256;
+    engram_graft_alpha_ = alpha;
+    engram_graft_tau_ = tau;
   }
 
   bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) override {
@@ -10332,7 +10506,10 @@ public:
     uint64_t h = 0xCBF29CE484222325ull; // FNV-1a
     for (const unsigned char ch : path_ec ? model_dir_ : canonical.string())
       h = (h ^ ch) * 0x100000001B3ull;
-    spill_tag_ = h ^ (uint64_t(C_) << 12) ^ (uint64_t(kv_mode_) << 8) ^ (has_mtp_ ? 1ull : 0ull);
+    const uint64_t base_tag = h ^ (uint64_t(C_) << 12) ^ (uint64_t(kv_mode_) << 8) ^ (has_mtp_ ? 1ull : 0ull);
+    spill_tag_ = engram_graft::combine_spill_tag(
+        base_tag, engram_graft_sha256_, engram_graft_alpha_, engram_graft_tau_);
+    if (!spill_tag_) spill_tag_ = 1ULL;
     if (!spill_ram_on_)
       spill_scan();
     spill_on_ = true;
@@ -10671,11 +10848,17 @@ public:
     return spill_write_slot(slot, tokens > 0 ? static_cast<int>(tokens) : p);
   }
   bool kv_restore(int slot, uint64_t key, int64_t tokens) override {
-    if (slot >= 0 && slot < num_slots_) tree_parents_[static_cast<size_t>(slot)].clear();
+    if (slot >= 0 && slot < num_slots_) {
+      tree_parents_[static_cast<size_t>(slot)].clear();
+      if (engram_graft_) engram_graft_->reset_slot(slot);
+    }
     return spill_read_slot(slot, key, tokens);
   }
   bool snap_restore_disk(int slot, uint64_t key) override {
-    if (slot >= 0 && slot < num_slots_) tree_parents_[static_cast<size_t>(slot)].clear();
+    if (slot >= 0 && slot < num_slots_) {
+      tree_parents_[static_cast<size_t>(slot)].clear();
+      if (engram_graft_) engram_graft_->reset_slot(slot);
+    }
     return spill_read_slot(slot, key, 0);
   }
 };
