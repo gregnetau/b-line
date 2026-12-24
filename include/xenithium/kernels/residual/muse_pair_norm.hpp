@@ -9,6 +9,13 @@
 
 namespace xenithium::kernels {
 
+// The QAT g256 correction of the matmul whose fp32 output a kernel reads (onednn_qat_g256_repack's: out[r][c] += sum_i rs[r][i] corr[i][c]), added by that kernel
+// instead of a launch of its own. rs [rows][ng_pad], corr [ng_pad][ld] at the reader's first column, ng <= 32 live groups. rs == nullptr: nothing to add.
+struct QatCorrIn {
+  const sycl::ext::oneapi::bfloat16 *rs = nullptr, *corr = nullptr;
+  int ng = 0, ng_pad = 0, ld = 0;
+};
+
 // Fuses up to three Muse sublayer-boundary kernels into one ESIMD launch (ng = n / 256 items per row work-group,
 // each item owning one exact 256-column QAT group):
 //   1. When wire != nullptr: TP2 mailbox all-reduce of fp32 partials `part` (bf16 or fp32 wire, parity & 1)
@@ -38,7 +45,8 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
     int8_t *qat_aq,
     float *qat_sa,
     sycl::ext::oneapi::bfloat16 *qat_rs,
-    int ng_pad);
+    int ng_pad,
+    const QatCorrIn &corr = {});  // reduce-scatter wire only; its rs may be qat_rs (same ng_pad)
 
 
 // ---- TP4 prefill lane exchange (copy-engine transport; see engine_model.cpp lane_exchange) ----

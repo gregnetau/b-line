@@ -109,6 +109,11 @@ struct KvCompactLayer {
 };
 void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id);
 
+// XEN_MUSE_FAST_HELPERS=1: the ESIMD forms of qk_prep_i4, the unrotating gate and swiglu (off by default)
+bool fast_helpers();
+// The fast gate into row sums of its own (rs_bf16 may be a buffer the matmul before it still needs).
+void gate_unrot_fast_f32(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, bf16 *rs_bf16);
+
 // The gated output: attn[i] = bf16(bf16(attn[i]) * bf16(sigmoid(bf16(gate[i])))) (the gqa merge's rounding points, the
 // gate from the separate gate_proj fp32 output).
 void gate_apply(sycl::queue &q, bf16 *attn, const float *gate, int n);

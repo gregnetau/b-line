@@ -1,4 +1,5 @@
 #include <cstring>
+#include <sycl/ext/intel/esimd.hpp>
 // Xenithium · muse arch: the B70 (SYCL) small kernels of the engine path.
 // Changed in 2026 by nxtlvltech: new file for the GPU path (not upstream; see NOTICE, CHANGES.md).
 #include "engine_kernels.hpp"
@@ -741,6 +742,218 @@ void qk_prep_i8(sycl::queue &q, const float *q_in, const float *k_in, const floa
 namespace {
 template <class T> class QkPrepI4K;
 }
+// ---- XEN_MUSE_FAST_HELPERS=1: the decode step's small kernels as one ESIMD thread per (row, head) or (row, 256 columns), everything in registers: no SLM and
+// no barriers (the SIMT forms take up to 20 per launch). The same arithmetic in the same order; exp, sin and cos may differ in the last fp32 bit.
+bool fast_helpers() {
+  static const bool v = [] { const char *e = std::getenv("XEN_MUSE_FAST_HELPERS"); return e && std::string(e) == "1"; }();
+  return v;
+}
+namespace {
+namespace ei = sycl::ext::intel::esimd;
+template <class T> class QkPrepI4FastK;
+template <class T> class GateUnrotFastK;
+template <class T> class SwiGluFastK;
+template <int N>
+SYCL_ESIMD_FUNCTION inline ei::simd<float, N> bfr(ei::simd<float, N> x) { return ei::simd<float, N>(ei::simd<bf16, N>(x)); }
+template <int N>
+SYCL_ESIMD_FUNCTION inline ei::simd<float, N> load_f(const float *p) {
+  ei::simd<float, N> v;
+#pragma unroll
+  for (int i = 0; i < N; i += 64) v.template select<64, 1>(i) = ei::block_load<float, 64>(p + i);
+  return bfr<N>(v);
+}
+template <int N>
+SYCL_ESIMD_FUNCTION inline ei::simd<float, N> load_f(const bf16 *p) {
+  ei::simd<bf16, N> v;
+#pragma unroll
+  for (int i = 0; i < N; i += 128) v.template select<128, 1>(i) = ei::block_load<bf16, 128>(p + i);
+  return ei::simd<float, N>(v);
+}
+SYCL_ESIMD_FUNCTION inline ei::simd<float, 128> rot_signs() {
+  ei::simd<uint32_t, 4> w;
+  w[0] = static_cast<uint32_t>(kRotMaskLo), w[1] = static_cast<uint32_t>(kRotMaskLo >> 32), w[2] = static_cast<uint32_t>(kRotMaskHi), w[3] = static_cast<uint32_t>(kRotMaskHi >> 32);
+  ei::simd<float, 128> s;
+  const ei::simd<uint32_t, 32> sh(0, 1);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const ei::simd<uint32_t, 32> b = (ei::simd<uint32_t, 32>(static_cast<uint32_t>(w[i])) >> sh) & 1u;
+    s.template select<32, 1>(i * 32) = ei::simd<float, 32>(b) * 2.f - 1.f;
+  }
+  return s;
+}
+// H_128 v (natural order), the butterflies from the closest pair to the farthest: each pass takes neighbours and leaves sums | differences, so 7 passes
+// bring the order back.
+SYCL_ESIMD_FUNCTION inline ei::simd<float, 128> fwht128_v(ei::simd<float, 128> v) {
+#pragma unroll
+  for (int i = 0; i < 7; ++i) {
+    const ei::simd<float, 64> a = v.template select<64, 2>(0), b = v.template select<64, 2>(1);
+    v.template select<64, 1>(0) = a + b;
+    v.template select<64, 1>(64) = a - b;
+  }
+  return v;
+}
+// sin and cos of 64 angles in [0, 2^17]: reduced by pi / 2 in two fused steps, then minimax polynomials (< 1e-7 absolute)
+SYCL_ESIMD_FUNCTION inline void sincos64(ei::simd<float, 64> x, ei::simd<float, 64> &s, ei::simd<float, 64> &c) {
+  const ei::simd<float, 64> k = ei::rnde<float, 64>(x * 0.636619772367581343f);
+  ei::simd<float, 64> r = sycl::ext::intel::experimental::esimd::fma(k, ei::simd<float, 64>(-1.57079637050628662109375f), x);
+  r = sycl::ext::intel::experimental::esimd::fma(k, ei::simd<float, 64>(4.37113900018624283e-8f), r);
+  const ei::simd<float, 64> z = r * r;
+  const ei::simd<float, 64> sp = r + r * z * (-1.6666654611e-1f + z * (8.3321608736e-3f + z * -1.9515295891e-4f));
+  const ei::simd<float, 64> cp = 1.f - 0.5f * z + z * z * (4.166664568298827e-2f + z * (-1.388731625493765e-3f + z * 2.443315711809948e-5f));
+  const ei::simd<int32_t, 64> qi = k;
+  const ei::simd_mask<64> sw = (qi & 1) != 0, sn = (qi & 2) != 0, cn = ((qi + 1) & 2) != 0;
+  s = sp, s.merge(cp, sw), c = cp, c.merge(sp, sw);
+  s.merge(-s, sn), c.merge(-c, cn);
+}
+// 256 activations -> int8 codes; the group's scale and row sum go to SLM and the row's first thread writes them in whole blocks (a 2- or 4-byte store per thread
+// into a shared line costs about 1 us per launch). One work-group per row, ng threads.
+constexpr int kFastGroups = 32;  // the most 256-column groups per row
+SYCL_ESIMD_FUNCTION inline void qat_store(ei::simd<float, 256> x, int8_t *dst, float *sa, bf16 *rs, int g, int ng, int ng_pad) {
+  const float amax = ei::hmax<float>(ei::simd<float, 256>(ei::abs(x)));
+  const float rsum = ei::reduce<float>(x, std::plus<>());
+  const float s = amax > 0.0f ? (amax / 127.0f) : 0.0f, inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+  ei::slm_block_store<float, 1>(g * 4, ei::simd<float, 1>(s));
+  ei::slm_block_store<float, 1>(kFastGroups * 4 + g * 4, ei::simd<float, 1>(rsum));
+#pragma unroll
+  for (int i = 0; i < 256; i += 128) {
+    ei::simd<float, 128> q = ei::rnde<float, 128>(ei::simd<float, 128>(x.template select<128, 1>(i)) * inv);
+    q = ei::max<float, 128>(ei::min<float, 128>(q, ei::simd<float, 128>(127.f)), ei::simd<float, 128>(-127.f));
+    ei::simd<int8_t, 128> b = ei::simd<int32_t, 128>(q);
+    ei::block_store<uint32_t, 32>(reinterpret_cast<uint32_t *>(dst + i), b.template bit_cast_view<uint32_t>().read());
+  }
+  ei::barrier();
+  if (g) return;
+  ei::simd<float, kFastGroups> sv = ei::slm_block_load<float, kFastGroups>(0), rv = ei::slm_block_load<float, kFastGroups>(kFastGroups * 4);
+  rv.merge(0.f, ei::simd<int32_t, kFastGroups>(0, 1) >= ng);
+  ei::simd<bf16, kFastGroups> rb = rv;
+  int at = 0;  // ng floats: 16, 8, 4, 2, 1
+  auto put = [&]<int N>() SYCL_ESIMD_FUNCTION {
+    if (ng - at >= N) {
+      ei::simd<float, N> v;
+#pragma unroll
+      for (int k = 0; k < N; ++k) v[k] = static_cast<float>(sv[at + k]);
+      ei::block_store<float, N>(sa + at, v);
+      at += N;
+    }
+  };
+  if (ng >= 16) {
+    ei::block_store<float, 16>(sa, sv.template select<16, 1>(0));
+    at = 16;
+  }
+  put.template operator()<8>(), put.template operator()<4>(), put.template operator()<2>(), put.template operator()<1>();
+  ei::block_store<uint32_t, 8>(reinterpret_cast<uint32_t *>(rs), rb.template bit_cast_view<uint32_t>().template select<8, 1>(0).read());
+  if (ng_pad > 16) ei::block_store<uint32_t, 8>(reinterpret_cast<uint32_t *>(rs + 16), rb.template bit_cast_view<uint32_t>().template select<8, 1>(8).read());
+}
+template <class T>
+void swiglu_fast(sycl::queue &q, const T *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs) {
+  const int ng = inter / 256, ng_pad = (ng + 15) & ~15;
+  q.parallel_for<SwiGluFastK<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng, ng), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    ei::slm_init<kFastGroups * 8>();
+    const int r = static_cast<int>(it.get_group(0)), g = static_cast<int>(it.get_local_id(0));
+    const T *p = gu + static_cast<size_t>(r) * 2 * inter + g * 256;
+    ei::simd<float, 256> x;
+#pragma unroll
+    for (int i = 0; i < 256; i += 128) {
+      const ei::simd<float, 128> gv = load_f<128>(p + i), uv = load_f<128>(p + inter + i);
+      const ei::simd<float, 128> sg = ei::inv(ei::simd<float, 128>(1.f + ei::exp<float, 128>(-gv)));
+      x.template select<128, 1>(i) = bfr<128>(bfr<128>(gv * sg) * uv);
+    }
+    qat_store(x, aq + static_cast<size_t>(r) * inter + g * 256, sa + static_cast<size_t>(r) * ng, rs + static_cast<size_t>(r) * ng_pad, g, ng, ng_pad);
+  });
+}
+template <class T>
+void gate_unrot_fast(sycl::queue &q, const bf16 *attn, const T *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, bf16 *rs) {
+  const int ng = cols / 256, ng_pad = (ng + 15) & ~15;
+  q.parallel_for<GateUnrotFastK<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng, ng), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    ei::slm_init<kFastGroups * 8>();
+    const int r = static_cast<int>(it.get_group(0)), g = static_cast<int>(it.get_local_id(0));
+    const ei::simd<float, 128> sgn = rot_signs();
+    ei::simd<float, 256> x;
+#pragma unroll
+    for (int i = 0; i < 256; i += 128) {
+      const ei::simd<float, 128> a = load_f<128>(attn + static_cast<size_t>(r) * cols + g * 256 + i);
+      const ei::simd<float, 128> gv = load_f<128>(gate + static_cast<size_t>(r) * ld_gate + g * 256 + i);
+      const ei::simd<float, 128> sg = bfr<128>(ei::inv(ei::simd<float, 128>(1.f + ei::exp<float, 128>(-gv))));
+      x.template select<128, 1>(i) = bfr<128>(bfr<128>(fwht128_v(a) * kInvSqrt128 * sgn) * sg);
+    }
+    qat_store(x, aq + static_cast<size_t>(r) * cols + g * 256, sa + static_cast<size_t>(r) * ng, rs + static_cast<size_t>(r) * ng_pad, g, ng, ng_pad);
+  });
+}
+// 128 rotated values -> int4 codes with one scale and minimum per 64 (quant_store_g64)
+SYCL_ESIMD_FUNCTION inline void i4_store(ei::simd<float, 128> x, uint8_t *dst, uint32_t *sc) {
+  ei::simd<uint8_t, 64> out;
+  ei::simd<uint32_t, 2> w;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const ei::simd<float, 64> v = x.template select<64, 1>(h * 64);
+    const ei::simd<float, 1> z = bfr<1>(ei::simd<float, 1>(ei::hmin<float>(v)));
+    const float zf = z[0], mx = ei::hmax<float>(v);
+    const float sf = bfr<1>(ei::simd<float, 1>((mx > zf ? mx - zf : 0.f) / 15.0f))[0];
+    const float inv_s = sf > 0.0f ? 1.0f / sf : 0.0f;
+    w[h] = (sycl::bit_cast<uint32_t>(sf) >> 16) | (sycl::bit_cast<uint32_t>(zf) & 0xffff0000u);
+    ei::simd<float, 64> c = (v - zf) * inv_s;
+    c = ei::rnde<float, 64>(ei::min<float, 64>(ei::max<float, 64>(c, ei::simd<float, 64>(0.f)), ei::simd<float, 64>(15.f)));
+    ei::simd<uint16_t, 64> u = ei::simd<int32_t, 64>(c);
+    out.template select<32, 1>(h * 32) = ei::simd<uint16_t, 32>(ei::simd<uint16_t, 32>(u.template select<32, 2>(0)) | (ei::simd<uint16_t, 32>(u.template select<32, 2>(1)) << 4));
+  }
+  ei::block_store<uint32_t, 16>(reinterpret_cast<uint32_t *>(dst), out.template bit_cast_view<uint32_t>().read());
+  ei::block_store<uint32_t, 2>(sc, w);
+}
+template <class T>
+void qk_prep_fast(sycl::queue &q, const T *q_in, const T *k_in, const T *v_in, bf16 *q_out, uint8_t *kcache, uint8_t *vcache, uint32_t *kscale, uint32_t *vscale, int rows,
+                  int64_t pos0, const float *inv_freq, int heads, int kv_heads, float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word,
+                  const int32_t *tree_depths, int64_t stride_q, int64_t stride_k, int64_t stride_v, int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos,
+                  const int32_t *row_rope_pos) {
+  const int units = heads + 2 * kv_heads;
+  q.parallel_for<QkPrepI4FastK<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * units, units), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int hi = static_cast<int>(it.get_local_id(0)), row = static_cast<int>(it.get_group(0));
+    const bool is_q = hi < heads, is_v = hi >= heads + kv_heads;
+    const T *src = is_q ? q_in + static_cast<int64_t>(row) * stride_q + static_cast<int64_t>(hi) * 128
+                 : is_v ? v_in + static_cast<int64_t>(row) * stride_v + static_cast<int64_t>(hi - heads - kv_heads) * 128
+                        : k_in + static_cast<int64_t>(row) * stride_k + static_cast<int64_t>(hi - heads) * 128;
+    ei::simd<float, 128> x = load_f<128>(src);
+    int64_t pos, pos_rope;
+    int slot = slot_id;
+    if (row_pos) {
+      if (row_slots) slot = row_slots[row];
+      pos = row_pos[row];
+      pos_rope = row_rope_pos ? static_cast<int64_t>(row_rope_pos[row]) : pos;
+    } else {
+      const int64_t p_base = pos_word ? static_cast<int64_t>(pos_word[0]) : pos0;
+      pos = p_base + row;
+      pos_rope = tree_depths ? (p_base + static_cast<int64_t>(tree_depths[row])) : pos;
+    }
+    if (!is_v) {
+      ei::simd<float, 64> a = x.template select<64, 1>(0), b = x.template select<64, 1>(64);
+      const float ss = ei::reduce<float>(ei::simd<float, 64>(a * a + b * b), std::plus<>());
+      const float inv = ei::div_ieee(ei::simd<float, 1>(1.0f), ei::sqrt_ieee(ei::simd<float, 1>(ss / 128.0f + eps)))[0] * (is_q ? qk_scale : 1.0f);
+      a *= inv, b *= inv;
+      if (rope) {
+        ei::simd<float, 64> sn, cs;
+        sincos64(ei::block_load<float, 64>(inv_freq) * static_cast<float>(static_cast<int32_t>(pos_rope)), sn, cs);
+        x.template select<64, 1>(0) = a * cs - b * sn;
+        x.template select<64, 1>(64) = b * cs + a * sn;
+      } else {
+        x.template select<64, 1>(0) = a;
+        x.template select<64, 1>(64) = b;
+      }
+      if (!is_q) x = bfr<128>(x);
+    }
+    x = fwht128_v(x * rot_signs()) * kInvSqrt128;
+    if (is_q) {
+      ei::block_store<bf16, 128>(q_out + (static_cast<int64_t>(row) * heads + hi) * 128, ei::simd<bf16, 128>(x));
+      return;
+    }
+    const int kh = is_v ? hi - heads - kv_heads : hi - heads;
+    const int32_t pg = static_cast<int32_t>(pos >> 6), page_in_slot = ring_pages > 0 ? pg % ring_pages : pg;
+    const size_t tok_idx = (static_cast<size_t>(static_cast<int64_t>(slot) * slot_pages + page_in_slot) * kv_heads + kh) * 64 + static_cast<size_t>(pos & 63);
+    i4_store(x, (is_v ? vcache : kcache) + tok_idx * 64, (is_v ? vscale : kscale) + tok_idx * 2);
+  });
+}
+}  // namespace
+void gate_unrot_fast_f32(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, bf16 *rs) {
+  gate_unrot_fast<float>(q, attn, gate, rows, cols, ld_gate, aq, sa, rs);
+}
 template <class T>
 static void qk_prep_i4_t(sycl::queue &q, const T *q_in, const T *k_in, const T *v_in, bf16 *q_out, uint8_t *kcache, uint8_t *vcache,
                 uint32_t *kscale, uint32_t *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
@@ -753,6 +966,9 @@ static void qk_prep_i4_t(sycl::queue &q, const T *q_in, const T *k_in, const T *
   const int64_t stride_q = ld_q > 0 ? ld_q : static_cast<int64_t>(heads) * 128;
   const int64_t stride_k = ld_k > 0 ? ld_k : static_cast<int64_t>(kv_heads) * 128;
   const int64_t stride_v = ld_v > 0 ? ld_v : static_cast<int64_t>(kv_heads) * 128;
+  if (fast_helpers())
+    return qk_prep_fast<T>(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, qk_scale, eps, rope, ring_pages, pos_word, tree_depths, stride_q,
+                           stride_k, stride_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos);
   q.submit([&](sycl::handler &cgh) {
     sycl::local_accessor<float, 1> smem(sycl::range<1>(128), cgh);
     cgh.parallel_for<QkPrepI4K<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * groups * half, half), [=](sycl::nd_item<1> it) {
@@ -1193,6 +1409,7 @@ static void gate_apply_unrot128_strided_qat_prequant_t(sycl::queue &q, const bf1
                                               int8_t *aq, float *sa, bf16 *rs_bf16) {
   if (rows < 1 || cols < 256 || (cols % 256) != 0 || ld_gate < cols)
     throw std::invalid_argument("gate_apply_unrot128_strided_qat_prequant: invalid dims");
+  if (fast_helpers() && cols / 256 <= kFastGroups) return gate_unrot_fast<T>(q, attn, gate, rows, cols, ld_gate, aq, sa, rs_bf16);
   const int ng = cols / 256;
   const int ng_pad = (ng + 15) & ~15;
   constexpr int kWg = 128;  // 2 x 64-thread halves, one per 128-dim head in the 256-elem QAT group
@@ -1286,6 +1503,7 @@ template <class T>
 static void swiglu_qat_prequant_t(sycl::queue &q, const T *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16) {
   if (rows < 1 || inter < 256 || (inter % 256) != 0)
     throw std::invalid_argument("swiglu_qat_prequant: invalid dims");
+  if (fast_helpers() && inter / 256 <= kFastGroups) return swiglu_fast<T>(q, gu, inter, rows, aq, sa, rs_bf16);
   const int ng = inter / 256;
   const int ng_pad = (ng + 15) & ~15;
   constexpr int kWg = 64;
