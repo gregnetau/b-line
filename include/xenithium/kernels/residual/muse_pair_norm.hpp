@@ -66,6 +66,8 @@ sycl::event muse_rs_quant(sycl::queue &q, const float *part, int rows, int n, in
 sycl::event muse_rs_sum(sycl::queue &q, const float *part, int rows, int n, int card, const uint8_t *recv, uint8_t *out, const sycl::event *dep);
 // muse_lane_wait on the three other cards' flags (flags[4 * source card]).
 sycl::event muse_lane_wait3(sycl::queue &q, uint32_t *flags, int card, uint32_t expect, uint32_t *error);
+// The four quarter blobs as plain bf16 rows [rows][n].
+sycl::event muse_rs_out(sycl::queue &q, const uint8_t *own, const uint8_t *recv, int card, int rows, int n, sycl::ext::oneapi::bfloat16 *out);
 // The epilogue with the sum from the four quarter blobs: this card's in own, the others in recv.
 sycl::event muse_rs_post_norm_rmsnorm_qat(
     sycl::queue &q, const uint8_t *own, const uint8_t *recv, int card, sycl::ext::oneapi::bfloat16 *res, const sycl::ext::oneapi::bfloat16 *post_gain,

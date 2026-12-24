@@ -236,6 +236,8 @@ class DFlash {
     const kernels::PairSplit *split = nullptr;
     uint32_t split_seq = 0;
   };
+  // The caller's own all-reduce of the fc partials (Lend::part -> Lend::t on every card) in place of the wire's; false: not taken.
+  std::function<bool(int rows)> ctx_reduce;
   // row0: the m rows start at prefill_features row row0 (a chunk's context in two parts).
   void prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> &lend, int parity, int row0 = 0);
   // The slot's deferred context rows at positions < pos into its ring (one many-row pass), the rest dropped (rewritten

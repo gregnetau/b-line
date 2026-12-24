@@ -1320,7 +1320,8 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> 
     k::df_rec_set(q, cd.pf_rec, pos0, slot);
     k::pf_dense(q, m, cd.fc, cd.feat_pf + static_cast<size_t>(row0) * fcols_, fcols_, k::PfOut{lend[c].part, nullptr, H});
   }
-  if (cards_.size() > 1 && lend[0].split != nullptr) {
+  if (cards_.size() > 1 && ctx_reduce && ctx_reduce(m)) {
+  } else if (cards_.size() > 1 && lend[0].split != nullptr) {
     const size_t C = cards_.size();
     sycl::queue *qs[k::kWireCardsMax] = {};
     const float *parts[k::kWireCardsMax] = {};

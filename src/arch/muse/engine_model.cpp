@@ -1738,6 +1738,7 @@ struct EngineModel::Impl {
       if (on) dflash->set_wire_bf16(true);
     }
     feat_of.assign(static_cast<size_t>(cfg.layers), -1);
+    dflash->ctx_reduce = [this](int m) { return rs_ctx_reduce(m); };
     for (int l = 0; l < cfg.layers; ++l) feat_of[static_cast<size_t>(l)] = dflash->feature_of(l);
     drafter_depth_max = dflash->max_depth();
     int nf = 0;
@@ -2211,6 +2212,46 @@ struct EngineModel::Impl {
       }
     }
   };
+
+  // The one-hop lane exchange for the drafter's context sums (df_part -> df_t), a whole chunk as one lane.
+  bool rs_ctx_reduce(int m) {
+    static const bool on = env_on("XEN_MUSE_CTX_RS");
+    const int D = cfg.hidden;
+    if (!on || C != 4 || lx.size() != 4 || row_split || D % 512 != 0 || m < 64 || m > rows_max || fab.host_staged()) return false;
+    const size_t B = lane_stride_b, qb = static_cast<size_t>(m) * (B / 4);
+    const uint32_t use = lane_use;
+    lane_use += 2;  // (the parity alternates from call to call through the wave's even count: two values keep it even)
+    lanes_ran = true;
+    const uint32_t val = use % 4094u + 1u;
+    const int par = static_cast<int>(use & 1u);
+    auto send = [&](int c, int hop, const uint8_t *src, sycl::event e) {
+      LaneCard &L = lx[static_cast<size_t>(c)];
+      for (int k = 1; k < 4; ++k) {
+        const int p = c ^ k;
+        LaneCard &P = lx[static_cast<size_t>(p)];
+        e = L.side->memcpy((hop ? P.recv2[par] : P.recv1[par]) + static_cast<size_t>(c) * qb, src + static_cast<size_t>(hop ? c : p) * qb, qb, e);
+        L.side->memcpy(P.flags + rs_flag_off(hop, par, 0, c), L.tab + static_cast<size_t>(val) * 4, 16);
+      }
+    };
+    for (int c = 0; c < C; ++c) {
+      LaneCard &L = lx[static_cast<size_t>(c)];
+      L.side->wait();  // every earlier lane's copies out of the send buffers (this call uses all rows of them)
+      send(c, 0, L.send1, kernels::muse_rs_quant(fab.compute(static_cast<size_t>(c)), cs[static_cast<size_t>(c)].df_part, m, D, c, L.send1, nullptr));
+    }
+    for (int c = 0; c < C; ++c) {
+      LaneCard &L = lx[static_cast<size_t>(c)];
+      sycl::queue &q = fab.compute(static_cast<size_t>(c));
+      kernels::muse_lane_wait3(q, L.flags + rs_flag_off(0, par, 0, 0), c, val, lane_err(c));
+      send(c, 1, L.send2, kernels::muse_rs_sum(q, cs[static_cast<size_t>(c)].df_part, m, D, c, L.recv1[par], L.send2, nullptr));
+    }
+    for (int c = 0; c < C; ++c) {
+      LaneCard &L = lx[static_cast<size_t>(c)];
+      sycl::queue &q = fab.compute(static_cast<size_t>(c));
+      kernels::muse_lane_wait3(q, L.flags + rs_flag_off(1, par, 0, 0), c, val, lane_err(c));
+      kernels::muse_rs_out(q, L.send2, L.recv2[par], c, m, D, cs[static_cast<size_t>(c)].df_t);
+    }
+    return true;
+  }
 
   struct RunSpec {
     int part_l0 = 0, part_l1 = -1;         // XEN_MUSE_PARTS: run layers [part_l0, part_l1) of a split call (-1: a whole call)
