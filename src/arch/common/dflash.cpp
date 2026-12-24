@@ -3,6 +3,7 @@
 #include "xenithium/rt/graph_policy.hpp"
 #include "xenithium/arch/common/dense_hint.hpp"
 #include "xenithium/util/wsl.hpp"
+#include <array>
 #include <cstdlib>
 #include <string_view>
 #include "xenithium/arch/common/drafter_archs.hpp"
@@ -917,13 +918,33 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
   // row's fp32 partial through the mailboxes; the same bits ((p0 + p1) + (p2 + p3) either way). A card writes its rows
   // into its peers' `out`: safe by the pass's order, because the next sum into the same buffer completes on a card only
   // after every peer sent the partial of that sum, and a peer's GEMM that makes it is queued behind its readers of `out`.
-  auto reduce = [&](Card &cd, sycl::queue &q, int rows, int parity, bf16 *Card::*out) {
+  // XEN_DF_AHEAD="x,a,r": KB of the next matrix brought into L2 during an exchange (x, at r GB/s, default 300) and of o during attention (a, at once); default none
+  static const std::array<int, 3> ahead_kb = [] {
+    std::array<int, 3> v{0, 0, 300};
+    const char *e = std::getenv("XEN_DF_AHEAD");
+    for (size_t i = 0; e && *e && i < v.size(); ++i) {
+      v[i] = std::max(0, std::atoi(e));
+      e = std::strchr(e, ',');
+      if (e) ++e;
+    }
+    return v;
+  }();
+  auto ahead_mat = [&](sycl::queue &q, const void *w, size_t bytes, int kb, bool paced) -> const k::L2AheadSet * {
+    if (!w || kb <= 0) return nullptr;
+    k::L2AheadSet a;
+    // spread over the whole matrix: its tiles are read side by side
+    a.add(k::l2_ahead_flat(w, bytes, static_cast<int>(std::max<size_t>(1, bytes / (static_cast<size_t>(kb) * 1024))) * 256));
+    if (paced && ahead_kb[2] > 0) a.cyc16 = k::l2_ahead_pace(ahead_kb[2]);
+    return k::l2_ahead_put(q, a);
+  };
+  auto ahead_dense = [&](sycl::queue &q, const k::DenseWeights &d) { return ahead_mat(q, d.w, d.w ? d.bytes() : 0, ahead_kb[0], true); };
+  auto reduce = [&](Card &cd, sycl::queue &q, int rows, int parity, bf16 *Card::*out, const k::L2AheadSet *ahead = nullptr) {
     // Host-staged default: owner path from kOwnerMinRows (4) on fp32 wire; with XEN_HOST_SMALL_MAIL=1 restores peer's
     // kOwnerSumRows (32) threshold so small batches use 1-launch WireQuad instead of 6-7 copy/flag/take commands.
     const int own_min = util::dflash_owner_sum_min_rows(fab_.host_staged(), wire_bf16_, fab_.host_tuning().small_mail);
     const bool use_own = C == 4 && rows >= own_min;
     if (!use_own && opt_.rs_wire && C == 4 && H == 6656 && !fab_.host_staged() && !cd.wire.quad.hop1_inbox[static_cast<size_t>(cd.wire.quad.card)] && wire_of(cd) == &cd.wire) {
-      k::muse_pair_reduce_rs(q, rows, H, cd.part, cd.wire, parity, cd.*out);
+      k::muse_pair_reduce_rs(q, rows, H, cd.part, cd.wire, parity, cd.*out, ahead);
       return;
     }
     if (!use_own) {
@@ -1039,11 +1060,12 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     each(4, [&](Card &cd, const Layer &ly, sycl::queue &q) {
       k::df_prep(q, rb, block_rows, cd.rec, hq_, hkv_, cd.yq, cd.ykv_b, ly.qn, ly.kn, eps, k::DfRope{cd.cos, cd.sin, rope.positions}, cd.qb, cd.kb, cd.vb, ly.ring);
       // is_causal (RadixArk's Qwen4 DFlash 2): block row j reads block rows 0..j; z-lab's checkpoints read the whole block
-      k::df_attn(q, rb, block_rows, cd.rec, hq_, hkv_, cd.qb, cd.kb, cd.vb, ly.ring, cfg_.window, cd.apart, cd.attn, cfg_.causal);
+      k::df_attn(q, rb, block_rows, cd.rec, hq_, hkv_, cd.qb, cd.kb, cd.vb, ly.ring, cfg_.window, cd.apart, cd.attn, cfg_.causal,
+                 ahead_mat(q, ly.o.w4.w, static_cast<size_t>(ly.o.w4.n) * ly.o.w4.k / 2, ahead_kb[1], false));
     });
     each(5, [&](Card &cd, const Layer &ly, sycl::queue &q) {
       lm_gemm(q, rb, cd.attn, ly.o, cd.part);
-      reduce(cd, q, rb, pa, &Card::mix);
+      reduce(cd, q, rb, pa, &Card::mix, ahead_dense(q, ly.mproj));
       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.mix, cd.dyn, pn, 1, ly.abase + 2 * H, cd.xc);
     });
     // MLP sublayer
@@ -1057,7 +1079,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     });
     each(8, [&](Card &cd, const Layer &ly, sycl::queue &q) {
       lm_gemm(q, rb, cd.h, ly.down, cd.part);
-      reduce(cd, q, rb, pm, &Card::mix);
+      reduce(cd, q, rb, pm, &Card::mix, l + 1 < cfg_.layers ? ahead_dense(q, cd.layers[static_cast<size_t>(l + 1)].aproj) : nullptr);
       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.mix, cd.dyn, pn, 1, ly.mbase + 2 * H, cd.mlp);
     });
   }

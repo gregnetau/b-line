@@ -1127,7 +1127,7 @@ class GqaMuseI4WinK;
 // NT threads per group: 32 (a core each) up to 19 groups, 16 (two per core) up to 39: three and four sequences in one wave.
 constexpr int win_units(int nt) { return nt == 32 ? 5 : 9; }  // the most 16-token units one thread takes
 template <int G, int NT>
-sycl::event attn_i4_win(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const bf16 *qb, bf16 *attn) {
+sycl::event attn_i4_win(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const bf16 *qb, bf16 *attn, const L2AheadSet *ahead) {
   constexpr int D = 128, kUnit = 16, kWinUnits = win_units(NT), kRowsOut = 64 / NT;  // kRowsOut: rows of 16 dims a thread adds up and writes
   constexpr float kmul = 0.08838834764831845f, kTinyS = 1.f / 1024;
   constexpr uint32_t kMaxOff = 0, kPartOff = NT * 32, kPartBytes = 1024 * 4 + 64;
@@ -1138,10 +1138,16 @@ sycl::event attn_i4_win(sycl::queue &q, const GqaShape &s, int m, const GqaCache
   const int rows_b = seg_m > 0 ? seg_m : (m < 16 ? m : 16), blocks = seg_m > 0 ? m / seg_m : (m + 15) / 16, halves = rows_b > 8 ? 2 : 1;
   const uint8_t *kp = c.k, *vp = c.v;
   const uint32_t *ksp = reinterpret_cast<const uint32_t *>(c.ks), *vsp = reinterpret_cast<const uint32_t *>(c.vs);
-  const int groups = blocks * hkv * G * halves;
+  // ahead goes to a work-group of its own on a core this kernel leaves idle, at a steady rate: sent at once, or by the working items, the cold requests fill
+  // L2's miss queue and the kernel's own reads wait behind them.
+  const int work = blocks * hkv * G * halves, groups = work + (ahead ? 1 : 0);
   return q.parallel_for<GqaMuseI4WinK<G, NT>>(sycl::nd_range<1>(static_cast<size_t>(groups) * NT, NT), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<kPartOff + (NT / 2) * kPartBytes>();
     const int gg = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
+    if (gg == work) {
+      l2_ahead(ahead, i, NT);
+      return;
+    }
     const int rg = gg % halves, h = (gg / halves) % G, kvh = (gg / (halves * G)) % hkv, blk = gg / (halves * G * hkv);
     const int r0 = seg_m > 0 ? blk * seg_m : blk * 16;
     const int nrows = seg_m > 0 ? seg_m : (m - r0 < 16 ? m - r0 : 16);
@@ -1681,7 +1687,7 @@ bool muse_pf_i8() {
 
 template <QsaKv KV, int G>
 sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb, gqa_bf16 *attn,
-                    bool windowed, const GqaTrainedPrefill *trained = nullptr) {
+                    bool windowed, const GqaTrainedPrefill *trained = nullptr, const L2AheadSet *ahead = nullptr) {
   // Split-K tail plan across all 32 Xe cores for both full and windowed ring layers (XEN_MUSE_LOC_SPLIT=0 disables windowed split).
   static const bool loc_split = [] { const char *e = std::getenv("XEN_MUSE_LOC_SPLIT"); return !e || std::string(e) != "0"; }();
   // A full layer walks the whole context, so a short call takes every work-group slot of the card (one 16-row block: 40 units on 20 Xe
@@ -1697,11 +1703,11 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
       const int seg = g_fa_dec.seg_m;
       static const bool win_fast = [] { const char *e = std::getenv("XEN_MUSE_WIN_FAST"); return e && std::string(e) == "1"; }();
       const int row_span = seg > 0 ? seg : (m < 16 ? m : 16), win_groups = (seg > 0 ? m / seg : (m + 15) / 16) * s.hkv() * G * (row_span > 8 ? 2 : 1);
-      // one wave only (a core has 32 threads at 256 GRF), one core left over
+      // one wave only (a core has 32 threads at 256 GRF), with room for the group that prefetches
       if (win_fast && windowed && s.window > 0 && s.window + row_span + 30 <= 16 * (32 * 4 + 4)) {
         const int cores = rt::launch_profile(q.get_device()).xe_cores;
-        if (win_groups < cores) return attn_i4_win<G, 32>(q, s, m, c, pos_word, qb, attn);
-        if (win_groups < 2 * cores) return attn_i4_win<G, 16>(q, s, m, c, pos_word, qb, attn);
+        if (win_groups < cores) return attn_i4_win<G, 32>(q, s, m, c, pos_word, qb, attn, ahead);
+        if (win_groups < 2 * cores) return attn_i4_win<G, 16>(q, s, m, c, pos_word, qb, attn, ahead);
       }
       auto run = [&]<int QB2>() {
         const FaTail t = windowed && !loc_split ? FaTail{}
@@ -1744,7 +1750,7 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
 
 sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb,
                              gqa_bf16 *attn, bool windowed, const int32_t *tree_rec, const int32_t *seg_rec, int seg_m,
-                             const uint32_t *tree_ancm, const int32_t *tree_depths, const GqaTrainedPrefill *trained) {
+                             const uint32_t *tree_ancm, const int32_t *tree_depths, const GqaTrainedPrefill *trained, const L2AheadSet *ahead) {
   if ((s.kv != QsaKv::bf16 && s.kv != QsaKv::i8 && s.kv != QsaKv::i4) || s.head_dim != 128 || (s.grp() != 16 && s.grp() != 8) || s.gate)
     throw std::invalid_argument("gqa_attn_fa_muse: bf16, int8 or int4 KV, head_dim 128, 8 or 16 q heads per kv head, no gate");
   if ((seg_rec != nullptr) != (seg_m > 0))
@@ -1771,13 +1777,13 @@ sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const Gqa
     ~Guard() { g_fa_dec = FaDec{}; }
   } guard(seg_m > 0 ? c.slot_pages : 0, tree_rec, seg_rec, seg_m, tree_ancm, tree_depths);
   if (s.grp() == 8) {
-    if (s.kv == QsaKv::i4) return muse_fa<QsaKv::i4, 8>(q, s, m, c, pos_word, qb, attn, windowed, trained);
-    return s.kv == QsaKv::i8 ? muse_fa<QsaKv::i8, 8>(q, s, m, c, pos_word, qb, attn, windowed, trained)
-                             : muse_fa<QsaKv::bf16, 8>(q, s, m, c, pos_word, qb, attn, windowed, trained);
+    if (s.kv == QsaKv::i4) return muse_fa<QsaKv::i4, 8>(q, s, m, c, pos_word, qb, attn, windowed, trained, ahead);
+    return s.kv == QsaKv::i8 ? muse_fa<QsaKv::i8, 8>(q, s, m, c, pos_word, qb, attn, windowed, trained, ahead)
+                             : muse_fa<QsaKv::bf16, 8>(q, s, m, c, pos_word, qb, attn, windowed, trained, ahead);
   }
-  if (s.kv == QsaKv::i4) return muse_fa<QsaKv::i4, 16>(q, s, m, c, pos_word, qb, attn, windowed, trained);
-  return s.kv == QsaKv::i8 ? muse_fa<QsaKv::i8, 16>(q, s, m, c, pos_word, qb, attn, windowed, trained)
-                           : muse_fa<QsaKv::bf16, 16>(q, s, m, c, pos_word, qb, attn, windowed, trained);
+  if (s.kv == QsaKv::i4) return muse_fa<QsaKv::i4, 16>(q, s, m, c, pos_word, qb, attn, windowed, trained, ahead);
+  return s.kv == QsaKv::i8 ? muse_fa<QsaKv::i8, 16>(q, s, m, c, pos_word, qb, attn, windowed, trained, ahead)
+                           : muse_fa<QsaKv::bf16, 16>(q, s, m, c, pos_word, qb, attn, windowed, trained, ahead);
 }
 
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {

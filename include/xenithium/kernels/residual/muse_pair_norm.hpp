@@ -6,6 +6,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/l2_ahead.hpp"
 
 namespace xenithium::kernels {
 
@@ -46,7 +47,8 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
     float *qat_sa,
     sycl::ext::oneapi::bfloat16 *qat_rs,
     int ng_pad,
-    const QatCorrIn &corr = {});  // reduce-scatter wire only; its rs may be qat_rs (same ng_pad)
+    const QatCorrIn &corr = {},           // reduce-scatter wire only; its rs may be qat_rs (same ng_pad)
+    const L2AheadSet *ahead = nullptr);  // l2_ahead_put's; reduce-scatter wire only: prefetched by the items that have no block to exchange
 
 
 // ---- TP4 prefill lane exchange (copy-engine transport; see engine_model.cpp lane_exchange) ----
@@ -85,6 +87,7 @@ sycl::event muse_rs_post_norm_rmsnorm_qat(
     int8_t *qat_aq, float *qat_sa, sycl::ext::oneapi::bfloat16 *qat_rs, int ng_pad);
 // The decode form for the drafter: pair_reduce's four-card sum of 6656 columns by one hop to each block's owner card and one back, int8 codes per
 // 32 columns (the slots of the same PairWire, left empty again). Every card writes the same out bits.
-sycl::event muse_pair_reduce_rs(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, sycl::ext::oneapi::bfloat16 *out);
+sycl::event muse_pair_reduce_rs(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, sycl::ext::oneapi::bfloat16 *out,
+                                const L2AheadSet *ahead = nullptr);  // l2_ahead_put's: prefetched by 64 items of its own
 
 }  // namespace xenithium::kernels

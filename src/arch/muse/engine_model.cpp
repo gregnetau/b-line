@@ -2141,6 +2141,41 @@ struct EngineModel::Impl {
     CardState &S = cs[static_cast<size_t>(c)];
     kernels::onednn_qat_g256_quant_rowsum(fab.compute(static_cast<size_t>(c)), a, rows, k, S.qat_aq, S.qat_sa, S.qat_rs);
   }
+  // XEN_MUSE_AHEAD="q,o,g,s,r,ga,ra": bytes of every weight column a decode step brings into L2 while the memory idles. Default: none.
+  //   q: the next layer's q | k | v | gate, during the exchange before it (256 of every 512 bytes)
+  //   o: the o projection, during window attention (XEN_MUSE_WIN_FAST's kernel)
+  //   g: gate | up, during the exchange before it (256 of every s bytes, default 1024)
+  //   r: the rate of the exchanges' prefetches in GB/s (default 300; 0: at once)
+  //   ga: the next bytes of gate | up, during window attention after o; ra: the rate there (default 250)
+  // Four cards with the int4 KV and the reduce-scatter wire. Hints only: the results are the same bits.
+  std::array<int, 7> ahead_b = [] {
+    std::array<int, 7> v{0, 0, 0, 1024, 300, 0, 250};
+    const char *e = std::getenv("XEN_MUSE_AHEAD");
+    for (size_t i = 0; e && *e && i < v.size(); ++i) {
+      v[i] = std::max(0, std::atoi(e));
+      e = std::strchr(e, ',');
+      if (e) ++e;
+    }
+    v[3] = std::max(256, v[3] / 256 * 256);
+    return v;
+  }();
+  // adds b bytes of m's columns (256 of every step), its scales and (corr) its correction matrix; false: nothing to add
+  static bool ahead_of(kernels::L2AheadSet &a, const QatMat &m, int b, bool corr, int step) {
+    const int kb = static_cast<int>(m.k / 2), nb = static_cast<int>(m.n) * 2, ng = static_cast<int>(m.k / 256);
+    if (b < 256 || !m.w || kb % 64 || nb % 64) return false;
+    if (corr && m.corr) a.add({m.corr, nb, (ng + 15) & ~15, 0, nb});
+    a.add({m.s, nb, ng, 0, nb});
+    a.add({m.w, kb, static_cast<int>(m.n), 0, std::min((b / 256 - 1) * step + 256, kb), step});
+    return true;
+  }
+  // what an exchange kernel reads after its exchange: the gains and the residual rows
+  static kernels::L2AheadSet ahead_exchange(const bf16 *post, const bf16 *pre, const bf16 *res, int n, int rows, int rate) {
+    kernels::L2AheadSet a;
+    for (const bf16 *g : {post, pre}) a.add({g, n * 2, 1, 0, n * 2});
+    a.add({res, n * 2, rows, 0, n * 2});
+    if (rate > 0) a.cyc16 = kernels::l2_ahead_pace(rate);
+    return a;
+  }
   void gemm(int c, const W4E &w, const QatMat *q4, const mix::MixMat *mm, const bf16 *a, float *cout, int rows, int ldc) {
     sycl::queue &q = fab.compute(static_cast<size_t>(c));
     if (mm && mm->valid()) {
@@ -2717,6 +2752,7 @@ struct EngineModel::Impl {
         }
         if (do_p && ran_pq) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.prequant_ms += ms(t0, t1); t0 = t1; }
       }
+      const bool dec_ahead = sp.decode_head && rows <= 32 && C == 4 && kv_i4 && fuse_pair_norm && !lane_here && qat_onednn && D % 128 == 0 && cs[0].wire.i8 && cs[0].wire.rs;
       const int QKVGl = 2 * QDl + 2 * KVDl;
       const bool cir = [&] {
         if (!corr_in_readers || C != 4 || !kv_i4 || !fuse_pair_norm || lane_here || !tp_col || debug || rows > 32 || !sp.decode_head) return false;
@@ -2795,6 +2831,17 @@ struct EngineModel::Impl {
         const int cnt = S.rows_c;
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         {
+          const kernels::L2AheadSet *ah_o = nullptr;
+          if (dec_ahead && local) {  // (a full layer keeps every core busy: no one to send them)
+            const LayerW &w = S.layers[static_cast<size_t>(l)];
+            kernels::L2AheadSet a;
+            if (ahead_b[6] > 0) a.cyc16 = kernels::l2_ahead_pace(ahead_b[6]);
+            if (ahead_of(a, w.o4, ahead_b[1], true, 256)) {
+              const int kb = static_cast<int>(w.mlp_gu4.k / 2), at = ahead_b[2] / 256 * ahead_b[3], len = (ahead_b[5] / 256 - 1) * ahead_b[3] + 256;
+              if (ahead_b[5] >= 256 && at + len <= kb) a.add({w.mlp_gu4.w, kb, static_cast<int>(w.mlp_gu4.n), at, len, ahead_b[3]});
+              ah_o = kernels::l2_ahead_put(q, a);
+            }
+          }
           kernels::GqaShape as;
           as.hidden = D;
           as.q_heads = Hl;
@@ -2845,7 +2892,7 @@ struct EngineModel::Impl {
             kernels::gqa_attn_fa_muse(q, as, cnt, gc, S.pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(S.q_b),
                                       reinterpret_cast<kernels::gqa_bf16 *>(S.attn_b), local,
                                       sp.is_tree ? S.seg_rec_d : nullptr, S.seg_rec_d, sp.seg_m,
-                                      nullptr, nullptr, qplan_ptr);
+                                      nullptr, nullptr, qplan_ptr, ah_o);
           } else {
             gc.pages = pt_base + static_cast<size_t>(sp.slot0) * spg;
             gc.slot_pages = 0;
@@ -2868,7 +2915,7 @@ struct EngineModel::Impl {
             kernels::gqa_attn_fa_muse(q, as, cnt, gc, S.pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(S.q_b),
                                       reinterpret_cast<kernels::gqa_bf16 *>(S.attn_b), local,
                                       (sp.is_tree && !wide_t) ? S.tree_rec_d : nullptr, nullptr, 0,
-                                      wide_t ? S.tree_ancm_d : nullptr, wide_t ? S.tree_depths_d : nullptr, qplan_ptr);
+                                      wide_t ? S.tree_ancm_d : nullptr, wide_t ? S.tree_depths_d : nullptr, qplan_ptr, ah_o);
           }
         }
         if (tap0 && l == 0 && c == 0) {
@@ -2934,7 +2981,12 @@ struct EngineModel::Impl {
               S.res, w.post_attn, w.pre_ffn, D, cfg.post_norm_eps, cfg.rms_eps, cnt, true,
               do_qat ? nullptr : S.xn,
               do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D,
-              cir ? kernels::QatCorrIn{S.qat_rs2, w.o4.corr, QDl / 256, (QDl / 256 + 15) & ~15, D} : kernels::QatCorrIn{});
+              cir ? kernels::QatCorrIn{S.qat_rs2, w.o4.corr, QDl / 256, (QDl / 256 + 15) & ~15, D} : kernels::QatCorrIn{},
+              [&]() -> const kernels::L2AheadSet * {
+                if (!dec_ahead) return nullptr;
+                kernels::L2AheadSet a = ahead_exchange(w.post_attn, w.pre_ffn, S.res, D, cnt, ahead_b[4]);
+                return ahead_of(a, w.mlp_gu4, ahead_b[2], false, ahead_b[3]) ? kernels::l2_ahead_put(fab.compute(static_cast<size_t>(c)), a) : nullptr;
+              }());
         }
         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }
         bool ran_pq = false;
@@ -3059,7 +3111,18 @@ struct EngineModel::Impl {
               fab.compute(static_cast<size_t>(c)), S.o_f, tp_col ? &S.wire : nullptr, par,
               S.res, w.post_ffn, next_norm, D, cfg.post_norm_eps, cfg.rms_eps, cnt, next_centered,
               (do_qat && !keep_xn) ? nullptr : S.xn,
-              do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D);
+              do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D, {},
+              [&]() -> const kernels::L2AheadSet * {
+                if (!dec_ahead || !next_is_layer) return nullptr;
+                kernels::L2AheadSet a = ahead_exchange(w.post_ffn, next_norm, S.res, D, cnt, ahead_b[4]);
+                if (!ahead_of(a, S.layers[static_cast<size_t>(l + 1)].qkvg4, ahead_b[0], true, 512)) return nullptr;
+                // the next attention's page table and segment records: it needs them before it can ask for K and V
+                const int spg = S.slot_pages[static_cast<size_t>(l + 1)];
+                const int32_t *pt = cfg.local[static_cast<size_t>(l + 1)] != 0 ? S.page_table_loc : S.page_table_glob;
+                a.add(kernels::l2_ahead_table(sp.multi_slot ? pt : pt + static_cast<size_t>(sp.slot0) * spg, static_cast<size_t>(spg) * 4));
+                if (sp.multi_slot) a.add(kernels::l2_ahead_table(S.seg_rec_d, static_cast<size_t>(sp.n_segs) * kernels::kSegRec * 4));
+                return kernels::l2_ahead_put(fab.compute(static_cast<size_t>(c)), a);
+              }());
         }
         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }
       } else {

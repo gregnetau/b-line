@@ -247,7 +247,7 @@ inline esimd::simd<float, N / 2> fold_sum(esimd::simd<float, N> v) SYCL_ESIMD_FU
 }
 
 sycl::event attn_e(sycl::queue &q, int rows, int sr, const int32_t *rec, int hq, int hkv, const bf16 *qb, const bf16 *kb, const bf16 *vb, const DfRing &ring, int window,
-                   bf16 *out, bool causal) {
+                   bf16 *out, bool causal, const L2AheadSet *ahead) {
   const int segs = (rows + sr - 1) / sr, grp = hq / hkv, Q = sr * grp, QC = (Q + kQ - 1) / kQ, R = ring.ring;
   const float scale = 1.f / std::sqrt(static_cast<float>(kD));
   const bf16 *rk = ring.k, *rv = ring.v;
@@ -323,6 +323,7 @@ sycl::event attn_e(sycl::queue &q, int rows, int sr, const int32_t *rec, int hq,
             const esimd::simd<bf16, kQ * 16> aq = esimd::slm_block_load<bf16, kQ * 16>(kSlmQ + static_cast<uint32_t>(cl * kQ * 32));
             S = xmx::dpas<8, 8, float, float, bf16, bf16>(S, bk, aq);
           }
+          if (ahead && bi == 0) l2_ahead(ahead, static_cast<int>(it.get_global_id(0)), static_cast<int>(it.get_global_range(0)));
           S *= scale;
           const esimd::simd<int, kQ * 16> pos = (iota + b * 16).template replicate_w<kQ, 16>(0);
           const esimd::simd_mask<kQ * 16> vis = (pos >= lov) & (pos <= hiv);
@@ -400,12 +401,12 @@ size_t df_attn_part_floats(int rows, int seg_rows, int hq, int window) {
 }
 
 sycl::event df_attn(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, int hq, int hkv, const df_bf16 *qb, const df_bf16 *kb, const df_bf16 *vb,
-                    const DfRing &ring, int window, float *part, df_bf16 *out, bool causal) {
+                    const DfRing &ring, int window, float *part, df_bf16 *out, bool causal, const L2AheadSet *ahead) {
   const int sr = seg_rows > 0 ? seg_rows : rows, segs = (rows + sr - 1) / sr, grp = hq / hkv;
   if (rows < 1 || hkv < 1 || hq % hkv || grp > kDfMaxGroup || sr > kMaxRows || window < 2 || ring.ring < window + sr || ring.hkv != hkv)
     throw std::invalid_argument("df_attn: shape");
   if (ring.ring % 16 == 0 && attn_al64(kb) && attn_al64(vb) && attn_al64(ring.k) && attn_al64(ring.v))
-    return attn_e(q, rows, sr, rec, hq, hkv, qb, kb, vb, ring, window, out, causal);
+    return attn_e(q, rows, sr, rec, hq, hkv, qb, kb, vb, ring, window, out, causal, ahead);
   const int D = kDfDim, NC = ctx_chunks(window) + 1, Q = sr * grp, R = ring.ring;
   // DSpine's 16-row block: queries past 32 per kv head go to further work-groups of 32 (query tiles)
   const int QT = (Q + kDfMaxQ - 1) / kDfMaxQ;

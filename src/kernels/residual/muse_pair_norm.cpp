@@ -276,7 +276,8 @@ sycl::event launch_fused(
     int ng_pad,
     const uint8_t *lane_own,
     const uint8_t *lane_peer,
-    const QatCorrIn &cin = {}) {
+    const QatCorrIn &cin = {},
+    const L2AheadSet *ahead = nullptr) {
   const bf16 *const c_rs = cin.rs, *const c_w = cin.corr;
   const int c_ng = cin.ng, c_pad = cin.ng_pad, c_ld = cin.ld;
   constexpr bool kHasWire = (WIRE_MODE != 0 && WIRE_MODE != 4 && WIRE_MODE != 5);
@@ -318,6 +319,7 @@ sycl::event launch_fused(
 
         if constexpr (WIRE_MODE == 6) {
           // reduce-scatter through the mailboxes: the first 16 items exchange a block each, the row passes to the 256-column items in SLM
+          if (ahead && g >= kRsBlocks) l2_ahead(ahead, row * (ng - kRsBlocks) + g - kRsBlocks, rows * (ng - kRsBlocks));
           if (g < kRsBlocks) {
             const size_t at = (at0 + static_cast<size_t>(row)) * static_cast<size_t>(wire_n_max);
             uint32_t *const box[4] = {rs_box0, rs_box1, rs_box2, rs_box3};
@@ -666,17 +668,18 @@ sycl::event dispatch_out(
     int ng_pad,
     const uint8_t *lane_own = nullptr,
     const uint8_t *lane_peer = nullptr,
-    const QatCorrIn &corr = {}) {
+    const QatCorrIn &corr = {},
+    const L2AheadSet *ahead = nullptr) {
   const bool do_qat = (qat_aq != nullptr);
   const bool write_xn = (xn_out != nullptr);
   if (do_qat && !write_xn)
     return launch_fused<WIRE_MODE, true, false, QUAD>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                                      xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, corr);
+                                                      xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, corr, ahead);
   if (do_qat && write_xn)
     return launch_fused<WIRE_MODE, true, true, QUAD>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, corr);
+                                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, corr, ahead);
   return launch_fused<WIRE_MODE, false, true, QUAD>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, corr);
+                                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, corr, ahead);
 }
 
 }  // namespace
@@ -699,7 +702,8 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
     float *qat_sa,
     bf16 *qat_rs,
     int ng_pad,
-    const QatCorrIn &corr) {
+    const QatCorrIn &corr,
+    const L2AheadSet *ahead) {
   if (rows < 1 || n < kGroupCols || (n % kGroupCols) != 0 || (n / kGroupCols) > kMaxGroups)
     throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: invalid rows=" + std::to_string(rows) + " n=" + std::to_string(n));
   if (!part || !res || !post_gain || !pre_gain)
@@ -717,7 +721,7 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
       // one hop to each block's owner card and one back, where the pair hops send every column twice
       if (wire->i8 && wire->rs && n == kRsBlocks * kRsCols && !wire->quad.hop1_inbox[static_cast<size_t>(wire->quad.card)])
         return dispatch_out<6, true>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, nullptr, nullptr, corr);
+                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, nullptr, nullptr, corr, ahead);
       if (corr.rs) throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: a fused correction needs the reduce-scatter wire");
       if (wire->i8)
         return dispatch_out<3, true>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
@@ -923,7 +927,7 @@ sycl::event muse_rs_post_norm_rmsnorm_qat(
 }
 
 struct MusePairReduceRsK;
-sycl::event muse_pair_reduce_rs(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out) {
+sycl::event muse_pair_reduce_rs(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out, const L2AheadSet *ahead) {
   if (rows < 1 || rows > kPairRows || n != kRsBlocks * kRsCols || !wire.quad.on() || wire.quad.hop1_inbox[static_cast<size_t>(wire.quad.card)] || !wire.error)
     throw std::invalid_argument("muse_pair_reduce_rs: 1..kPairRows rows of 6656 columns on a direct four-card wire");
   const size_t at0 = static_cast<size_t>(parity & 1) * kPairRows * static_cast<size_t>(n), hop = 2ull * kPairRows * static_cast<size_t>(n);
@@ -932,8 +936,15 @@ sycl::event muse_pair_reduce_rs(sycl::queue &q, int rows, int n, const float *pa
   const uint64_t wait = wire.wait_cycles;
   uint32_t *const error = wire.error;
   const uint32_t backoff = wire.spin_backoff;
-  return q.parallel_for<MusePairReduceRsK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kRsBlocks, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int id = static_cast<int>(it.get_global_id(0)), row = id / kRsBlocks, g = id % kRsBlocks, owner = g >> 2, sub = g & 3;
+  constexpr int kAheadItems = 64;
+  const int blocks = rows * kRsBlocks;
+  return q.parallel_for<MusePairReduceRsK>(sycl::nd_range<1>(static_cast<size_t>(blocks + (ahead ? kAheadItems : 0)), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int id = static_cast<int>(it.get_global_id(0));
+    if (id >= blocks) {
+      l2_ahead(ahead, id - blocks, kAheadItems);
+      return;
+    }
+    const int row = id / kRsBlocks, g = id % kRsBlocks, owner = g >> 2, sub = g & 3;
     uint32_t *const box[4] = {b0, b1, b2, b3};
     const size_t at = at0 + static_cast<size_t>(row) * n;
     const size_t cell = static_cast<size_t>(row) * n + static_cast<size_t>(g) * kRsCols;

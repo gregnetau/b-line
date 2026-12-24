@@ -37,6 +37,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/head/head.hpp"  // DraftNoiseRec
+#include "xenithium/kernels/l2_ahead.hpp"
 #include "xenithium/kernels/rows.hpp"
 
 namespace xenithium::kernels {
@@ -89,7 +90,7 @@ sycl::event df_prep(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, 
 // is_causal true): block row j reads block keys 0..j only. part: df_attn_part_floats.
 size_t df_attn_part_floats(int rows, int seg_rows, int hq, int window);
 sycl::event df_attn(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, int hq, int hkv, const df_bf16 *qb, const df_bf16 *kb, const df_bf16 *vb,
-                    const DfRing &ring, int window, float *part, df_bf16 *out, bool causal = false);
+                    const DfRing &ring, int window, float *part, df_bf16 *out, bool causal = false, const L2AheadSet *ahead = nullptr);  // ahead: l2_ahead_put's
 // host reference of one segment (q / kb / vb / ring as uint16 bits; ring_k / ring_v [ring][hkv][128] of the slot)
 void df_attn_ref(int seg_rows, int start, int hq, int hkv, const uint16_t *q, const uint16_t *kb, const uint16_t *vb, const uint16_t *ring_k,
                  const uint16_t *ring_v, int ring, int window, uint16_t *out, bool causal = false);
