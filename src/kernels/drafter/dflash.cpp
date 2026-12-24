@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <stdexcept>
 #include <vector>
 
@@ -34,6 +36,8 @@ class DfAttnE;
 class DfAttnMergeK;
 class DfTopkChunks;
 class DfTopkRows;
+class DfTopkFast;
+class DfConvFast;
 class DfTopkMerge;
 class DfTopkMerge2;
 class DfTopkMergeLists2;
@@ -87,11 +91,43 @@ sycl::event df_mean_cols(sycl::queue &q, int rows, const df_bf16 *src, int strea
 }
 
 // ---- conv -----------------------------------------------------------------------------------------
+// XEN_DF_FAST=1: the ESIMD forms of df_conv, df_topk and df_tree (off by default)
+static bool df_fast() {
+  static const bool v = [] { const char *e = std::getenv("XEN_DF_FAST"); return e && std::string(e) == "1"; }();
+  return v;
+}
+
 sycl::event df_conv(sycl::queue &q, int rows, int seg_rows, int hidden, int group, const df_bf16 *x, const float *dyn, int ld_dyn, int which,
                     const df_bf16 *base, df_bf16 *out) {
   if (rows < 1 || hidden < 1 || group < 1 || hidden % group || (which != 0 && which != 1) || seg_rows < 0)
     throw std::invalid_argument("df_conv: shape");
   const int G = hidden / group, sr = seg_rows > 0 ? seg_rows : rows;
+  if (df_fast() && group == 16 && hidden % 256 == 0) {  // an ESIMD item per (row, 256 columns), the same roundings
+    const int ni = hidden / 256;
+    return q.parallel_for<DfConvFast>(sycl::nd_range<1>(static_cast<size_t>(rows) * ni, ni), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      namespace esimd = sycl::ext::intel::esimd;
+      const int t = static_cast<int>(it.get_group(0)), c0 = static_cast<int>(it.get_local_id(0)) * 256;
+      const bool first = t % sr == 0;
+      const float *dr = dyn + static_cast<size_t>(t) * ld_dyn + c0 / 16;
+      auto rnd = [](esimd::simd<float, 128> v) SYCL_ESIMD_FUNCTION { return esimd::simd<float, 128>(esimd::simd<bf16, 128>(v)); };
+      esimd::simd<float, 16> d0 = esimd::simd<bf16, 16>(esimd::block_load<float, 16>(dr + (which * 2 + 0) * G)), d1 = esimd::simd<bf16, 16>(esimd::block_load<float, 16>(dr + (which * 2 + 1) * G));
+#pragma unroll
+      for (int h = 0; h < 256; h += 128) {
+        const bf16 *xp = x + static_cast<size_t>(t) * hidden + c0 + h;
+        const esimd::simd<float, 128> x0 = esimd::simd<bf16, 128>(esimd::block_load<bf16, 128>(xp));
+        const esimd::simd<float, 128> b0 = esimd::simd<bf16, 128>(esimd::block_load<bf16, 128>(base + c0 + h));
+        const esimd::simd<float, 128> b1 = esimd::simd<bf16, 128>(esimd::block_load<bf16, 128>(base + hidden + c0 + h));
+        esimd::simd<float, 128> x1(0.f);
+        if (!first) x1 = esimd::simd<bf16, 128>(esimd::block_load<bf16, 128>(xp - hidden));
+        const esimd::simd<float, 128> e0 = d0.template replicate_vs_w_hs<8, 1, 16, 0>(h / 16), e1 = d1.template replicate_vs_w_hs<8, 1, 16, 0>(h / 16);
+        esimd::simd<float, 128> o = rnd(b0 * x0);
+        o = rnd(o + e0 * x0);
+        o = rnd(o + rnd(b1 * x1));
+        o = rnd(o + e1 * x1);
+        esimd::block_store<bf16, 128>(out + static_cast<size_t>(t) * hidden + c0 + h, esimd::simd<bf16, 128>(o));
+      }
+    });
+  }
   return q.parallel_for<DfConvK>(sycl::range<1>(static_cast<size_t>(rows) * hidden), [=](sycl::id<1> id) {
     const int t = static_cast<int>(id[0]) / hidden, c = static_cast<int>(id[0]) % hidden, g = c / group;
     const int t0 = t / sr * sr;
@@ -624,12 +660,88 @@ sycl::event topk_merge_lists(sycl::queue &q, int rows, const uint64_t *a0, const
   });
 }
 
+// XEN_DF_FAST=1: steps 1 and 2 of df_topk as one launch, the same keys. A work-group per row, 64 items with n / 64 columns each. The 16th best of the items'
+// maxima bounds the row's 16th best key from below (16 items hold a key at least as good), so an item takes out only its keys down to that bound (few, never
+// more than 16); a key's place is the number of better ones. A column's key in 32 bits: ordered bf16 | 0xffff - column (n <= 57,344).
+constexpr int kFastTopkItems = 64, kFastTopkCols = 896;
+static sycl::event topk_fast(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, uint64_t *rk) {
+  namespace esimd = sycl::ext::intel::esimd;
+  constexpr int NI = kFastTopkItems, NC = kFastTopkCols;
+  const int per = (n / NI + 15) & ~15;  // columns per item (the last ones may have fewer, or none)
+  return q.parallel_for<DfTopkFast>(sycl::nd_range<1>(static_cast<size_t>(rows) * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<(NI + NI * kDfTopK) * 4>();
+    const int r = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
+    const int c0 = i * per, c1 = c0 + per < n ? c0 + per : n;
+    const float *row = logits + static_cast<size_t>(r) * ld;
+    esimd::simd<uint32_t, NC> key(0u);
+    const esimd::simd<uint32_t, 64> lane(0, 1);
+#pragma unroll 1
+    for (int c = c0; c < c1; c += 64) {
+      esimd::simd<float, 64> f(0.f);
+      if (c + 64 <= n) f = esimd::block_load<float, 64>(row + c);
+      else
+        for (int k = 0; k < 64 && c + k < n; k += 16) {  // (a row's tail: n is a multiple of 16)
+          const esimd::simd<float, 16> t = esimd::block_load<float, 16>(row + c + k);
+          f.template select<16, 1>(k) = t;
+        }
+      esimd::simd<bf16, 64> h = f;
+      esimd::simd<uint32_t, 64> b = h.template bit_cast_view<uint16_t>();
+      const esimd::simd_mask<64> nan = (b & 0x7fffu) > 0x7f80u;
+      b.merge(0u, b == 0x8000u);
+      esimd::simd<uint32_t, 64> o = b | 0x8000u;
+      o.merge(~b & 0xffffu, (b & 0x8000u) != 0u);
+      o.merge(0u, nan);
+      o = (o << 16) | (0xffffu - (lane + static_cast<uint32_t>(c)));
+      o.merge(0u, lane + static_cast<uint32_t>(c) >= static_cast<uint32_t>(c1));
+      key.template select<64, 1>(c - c0) = o;
+    }
+    uint32_t best = esimd::hmax<uint32_t>(key);
+    esimd::slm_block_store<uint32_t, 1>(static_cast<uint32_t>(i) * 4u, esimd::simd<uint32_t, 1>(best));
+    esimd::barrier();
+    uint32_t bound;
+    {  // the 16th best of the 64 maxima: this item's place among them decides whether it holds the bound; every item finds it by the same count
+      esimd::simd<uint32_t, NI> mx = esimd::slm_block_load<uint32_t, NI>(0);
+#pragma unroll 1
+      for (int k = 0; k < kDfTopK - 1; ++k) mx.merge(0u, mx == esimd::hmax<uint32_t>(mx));  // (keys are unique; idle items' zeros stay zero)
+      bound = esimd::hmax<uint32_t>(mx);
+    }
+    esimd::simd<uint32_t, kDfTopK> mine(0u);
+    int cnt = 0;
+#pragma unroll 1
+    while (cnt < kDfTopK && best != 0u && best >= bound) {
+      mine.template select<1, 1>(cnt) = best;
+      ++cnt;
+      key.merge(0u, key == best);
+      best = esimd::hmax<uint32_t>(key);
+    }
+    esimd::slm_block_store<uint32_t, kDfTopK>(static_cast<uint32_t>(NI + i * kDfTopK) * 4u, mine);
+    esimd::barrier();
+    if (cnt == 0) return;
+    esimd::simd<uint32_t, NI * kDfTopK> all;
+#pragma unroll
+    for (int k = 0; k < NI * kDfTopK; k += 64) all.template select<64, 1>(k) = esimd::slm_block_load<uint32_t, 64>(static_cast<uint32_t>(NI + k) * 4u);
+#pragma unroll 1
+    for (int k = 0; k < cnt; ++k) {
+      const uint32_t v = mine[k];
+      esimd::simd<uint16_t, NI * kDfTopK> gt(0);
+      gt.merge(1, all > v);
+      const uint32_t place = esimd::reduce<uint32_t>(gt, std::plus<>());
+      if (place >= kDfTopK) break;  // (the rest are worse)
+      esimd::simd<uint32_t, 2> w;
+      w[0] = 0xFFFFFFFEu - (static_cast<uint32_t>(col_base) + 0xffffu - (v & 0xffffu)), w[1] = v >> 16;
+      esimd::block_store<uint32_t, 2>(reinterpret_cast<uint32_t *>(rk + static_cast<size_t>(r) * kDfTopK + place), w);
+    }
+  });
+}
+
 sycl::event df_topk(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, void *scratch, const DfTopkWire *wire, uint64_t *keys) {
   if (rows < 1 || rows > kMaxRows || n < kDfTopK || ld < n) throw std::invalid_argument("df_topk: shape");
   const int chunks = (n + kTopkChunk - 1) / kTopkChunk;
   if (chunks * kDfTopK > kTopkItems * 8) throw std::invalid_argument("df_topk: too many columns");
   auto *ck = static_cast<uint64_t *>(scratch);                                // [rows][chunks][16]
   uint64_t *rk = ck + static_cast<size_t>(kMaxRows) * chunks * kDfTopK;       // [rows][16] this card's best
+  if (df_fast() && n >= kFastTopkItems * kDfTopK && n <= kFastTopkItems * kFastTopkCols) topk_fast(q, logits, ld, rows, n, col_base, rk);
+  else {
   // 1: per (row, chunk) the 16 best keys
   q.parallel_for<DfTopkChunks>(sycl::nd_range<1>(static_cast<size_t>(rows) * chunks * kTopkItems, kTopkItems), [=](sycl::nd_item<1> it) {
     const int g = static_cast<int>(it.get_group(0)), r = g / chunks, ch = g % chunks, lid = static_cast<int>(it.get_local_id(0));
@@ -671,6 +783,7 @@ sycl::event df_topk(sycl::queue &q, const float *logits, int ld, int rows, int n
       if (lid == 0) rk[static_cast<size_t>(r) * kDfTopK + k] = best;
     }
   });
+  }
   // 3: the peer card's list through the mailbox (uncached, every word its own flag: head.cpp's pick merge) into pk
   uint64_t *pk = rk + static_cast<size_t>(kMaxRows) * kDfTopK;  // [rows][16] the peer's best (zero without a wire)
   const bool wired = wire != nullptr;
@@ -902,6 +1015,160 @@ sycl::event df_tree_impl(sycl::queue &q, int segs, int seg_rows, const uint64_t 
   });
 }
 
+// XEN_DF_FAST=1: df_tree_impl without a cut. What a node's candidates need besides its token depends on the depth only: 16 items prepare every depth's
+// tokens, logits and noise in SLM and bring the codebook rows into the cache, then item 0 grows the tree alone, its state in registers, no barriers. A score's products are summed in another
+// order than df_tree_impl's: the last fp32 bits may differ, so only (near-)ties may.
+template <int kN>
+class DfTreeFast;
+template <int kN>
+sycl::event df_tree_fast(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *hp, const bf16 *pred_cb, const bf16 *succ_cb, const int32_t *anchors, int sub_k, int sub_s0,
+                         int budget, int32_t *tree, float tscale, const int32_t *sub_map, int sub_map_n, DfTreeNoise tree_noise) {
+  namespace esimd = sycl::ext::intel::esimd;
+  constexpr int NI = 16, K = kDfTopK, R = 256, kTreeInts = 1 + 2 * kN;
+  static_assert(K == 16);
+  const int D = seg_rows - 1;
+  const DraftNoiseRec *noise = tree_noise.rec;
+  const float noise_inv_t_max = tree_noise.inv_t_max;
+  return q.parallel_for<DfTreeFast<kN>>(sycl::nd_range<1>(static_cast<size_t>(segs) * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    constexpr uint32_t kTok = 0, kBase = kWideTreeRows * 64;            // [depth][16] tokens; [depth][16 logits | 16 noises]
+    constexpr uint32_t kClp = kBase + kWideTreeRows * 128, kCt = kClp + kN * 64;  // [node][rank]: log probabilities, tokens (written by item 0)
+    esimd::slm_init<kCt + kN * 64>();
+    constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+    const int s = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+    float nz_t = 0.f;
+    uint64_t nz_key = 0, nz_pos = 0;
+    if (noise) nz_t = noise[s].inv_t, nz_key = noise[s].key, nz_pos = noise[s].pos;
+    const bool use_nz = nz_t > 0.0f && nz_t <= noise_inv_t_max;
+    const float mul = use_nz ? nz_t : tscale;
+#pragma unroll 1
+    for (int dep = lid; dep < D; dep += NI) {  // the candidates of a node at depth dep: the keys of row dep + 1
+      const int row = s * seg_rows + dep + 1;
+      esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(hp + static_cast<size_t>(row) * R), pfp);
+      esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(hp + static_cast<size_t>(row) * R + 64), pfp);
+      esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(hp + static_cast<size_t>(row) * R + 128), pfp);
+      esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(hp + static_cast<size_t>(row) * R + 192), pfp);
+      esimd::simd<uint32_t, 32> kw = esimd::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t *>(keys + static_cast<size_t>(row) * K));
+      const esimd::simd<uint32_t, 16> lo = kw.template select<16, 2>(0), o = kw.template select<16, 2>(1);
+      esimd::simd<int32_t, 16> v = esimd::simd<uint32_t, 16>(0xFFFFFFFEu - lo);
+      if (sub_map) {
+        v.merge(0, (v < 0) | (v >= sub_map_n));
+        v = esimd::gather<int32_t, 16>(sub_map, esimd::simd<uint32_t, 16>(v) * 4u);
+      } else if (sub_k > 0) {
+        v.merge(v - sub_k + sub_s0, v >= sub_k);
+      }
+      esimd::simd<uint32_t, 16> b = ~o & 0xffffu;
+      b.merge(o & 0x7fffu, (o & 0x8000u) != 0u);
+      b <<= 16;
+      esimd::simd<float, 16> val = b.template bit_cast_view<float>();
+      esimd::slm_block_store<int32_t, 16>(kTok + static_cast<uint32_t>(dep) * 64u, v);
+#pragma unroll 1
+      for (int i = 0; i < 16; ++i) {
+        const uint32_t *sp = reinterpret_cast<const uint32_t *>(succ_cb + static_cast<size_t>(static_cast<int32_t>(v[i])) * R), *pp = reinterpret_cast<const uint32_t *>(pred_cb + static_cast<size_t>(static_cast<int32_t>(v[i])) * R);
+        esimd::prefetch<uint32_t, 64>(sp, pfp), esimd::prefetch<uint32_t, 64>(sp + 64, pfp);
+        if (dep + 1 < D) esimd::prefetch<uint32_t, 64>(pp, pfp), esimd::prefetch<uint32_t, 64>(pp + 64, pfp);
+      }
+      esimd::simd<float, 16> gn(0.f);
+      if (use_nz) {
+#pragma unroll 1
+        for (int i = 0; i < 16; ++i) {  // util::gumbel's uniform
+          const uint64_t h = util::mix64(nz_key ^ util::mix64((nz_pos + static_cast<uint64_t>(dep)) * 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(v[i])))));
+          gn[i] = (static_cast<float>(static_cast<uint32_t>(h >> 40)) + 0.5f) * (1.0f / 16777216.0f);
+        }
+        gn = esimd::min<float, 16>(gn, esimd::simd<float, 16>(0x1.fffffep-1f));
+        // ln u near u = 1 from 1 - u (exact there): the hardware log is absolute, not relative, close to 1
+        const esimd::simd<float, 16> e = 1.f - gn;
+        esimd::simd<float, 16> l = esimd::log<float, 16>(gn);
+        l.merge(-e * (1.f + e * (0.5f + e * (0.33333333f + e * (0.25f + e * 0.2f)))), e < 0.03125f);
+        gn = -esimd::log<float, 16>(-l);
+      }
+      esimd::slm_block_store<float, 32>(kBase + static_cast<uint32_t>(dep) * 128u, [&]() SYCL_ESIMD_FUNCTION { esimd::simd<float, 32> t; t.template select<16, 1>(0) = val, t.template select<16, 1>(16) = gn; return t; }());
+    }
+    esimd::barrier();
+    if (lid) return;
+    esimd::simd<int32_t, kN> ntok(0), npar(0), ndep(0), nnext(0);
+    esimd::simd<float, kN> nw(0.f), fw(-INFINITY);           // a node's weight; the weight of its next candidate
+    ntok[0] = anchors[s], npar[0] = -1;
+    const esimd::simd<int32_t, 16> iota(0, 1);
+    auto expand = [&](int node) SYCL_ESIMD_FUNCTION {
+      const int dep = ndep[node], row = s * seg_rows + dep + 1;
+      const bf16 *P = pred_cb + static_cast<size_t>(static_cast<int32_t>(ntok[node])) * R;
+      const esimd::simd<int32_t, 16> tk = esimd::slm_block_load<int32_t, 16>(kTok + static_cast<uint32_t>(dep) * 64u);
+      esimd::simd<float, 32> bn = esimd::slm_block_load<float, 32>(kBase + static_cast<uint32_t>(dep) * 128u);
+      esimd::simd<float, 256> x;
+      {
+        esimd::simd<bf16, 256> pv;
+        pv.template select<128, 1>(0) = esimd::block_load<bf16, 128>(P), pv.template select<128, 1>(128) = esimd::block_load<bf16, 128>(P + 128);
+        esimd::simd<float, 256> hv;
+#pragma unroll
+        for (int i = 0; i < 256; i += 64) hv.template select<64, 1>(i) = esimd::block_load<float, 64>(hp + static_cast<size_t>(row) * R + i);
+        const esimd::simd<bf16, 256> hb = hv;
+        const esimd::simd<bf16, 256> xb = esimd::simd<float, 256>(pv) * esimd::simd<float, 256>(hb);
+        x = xb;
+      }
+      esimd::simd<float, 16> sc;
+#pragma unroll 1
+      for (int c = 0; c < 16; c += 2) {
+        esimd::simd<bf16, 512> sv;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          const bf16 *S = succ_cb + static_cast<size_t>(static_cast<int32_t>(tk[c + k])) * R;
+          sv.template select<128, 1>(k * 256) = esimd::block_load<bf16, 128>(S), sv.template select<128, 1>(k * 256 + 128) = esimd::block_load<bf16, 128>(S + 128);
+        }
+        esimd::simd<float, 128> part;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {  // df_select's score, its products summed pairwise
+          esimd::simd<float, 256> sf = esimd::simd<bf16, 256>(sv.template select<256, 1>(k * 256));
+          sf *= x;
+          esimd::simd<float, 128> a = sf.template select<128, 1>(0) + sf.template select<128, 1>(128);
+          part.template select<64, 1>(k * 64) = esimd::simd<float, 64>(a.template select<64, 1>(0)) + esimd::simd<float, 64>(a.template select<64, 1>(64));
+        }
+        esimd::simd<float, 64> f1 = part.template select<64, 2>(0) + part.template select<64, 2>(1);
+        esimd::simd<float, 32> f2 = f1.template select<32, 2>(0) + f1.template select<32, 2>(1);
+        esimd::simd<float, 16> f3 = f2.template select<16, 2>(0) + f2.template select<16, 2>(1);
+        esimd::simd<float, 8> f4 = f3.template select<8, 2>(0) + f3.template select<8, 2>(1);
+        esimd::simd<float, 4> f5 = f4.template select<4, 2>(0) + f4.template select<4, 2>(1);
+        sc.template select<2, 1>(c) = f5.template select<2, 2>(0) + f5.template select<2, 2>(1);
+      }
+      sc = (esimd::simd<float, 16>(bn.template select<16, 1>(0)) + sc) * mul + esimd::simd<float, 16>(bn.template select<16, 1>(16));
+      const float mx = esimd::hmax<float>(sc);
+      const float se = esimd::reduce<float>(esimd::simd<float, 16>(esimd::exp<float, 16>(sc - mx)), std::plus<>());
+      const float lse = mx + esimd::log<float, 1>(esimd::simd<float, 1>(se))[0];
+      esimd::simd<int32_t, 16> rk(0);
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const float si = sc[i];
+        rk.merge(rk + 1, (sc < si) | ((sc == si) & (iota > i)));
+      }
+      const esimd::simd<uint32_t, 16> at = esimd::simd<uint32_t, 16>(rk) * 4u + static_cast<uint32_t>(node) * 64u;
+      const esimd::simd<float, 16> lp = sc - lse;
+      esimd::slm_scatter<float, 16>(at + kClp, lp);
+      esimd::slm_scatter<int32_t, 16>(at + kCt, tk);
+      fw[node] = static_cast<float>(nw[node]) + (mx - lse);
+    };
+    int n = 1;
+    if (D >= 1) expand(0);
+#pragma unroll 1
+    while (n - 1 < budget) {
+      const float w = esimd::hmax<float>(fw);
+      if (w == -INFINITY) break;
+      const int bi = static_cast<int>(esimd::fbl(esimd::pack_mask(fw == w)));
+      const int nx = nnext[bi];
+      ntok[n] = esimd::slm_scalar_load<int32_t>(kCt + static_cast<uint32_t>(bi * 16 + nx) * 4u), npar[n] = bi, ndep[n] = static_cast<int>(ndep[bi]) + 1, nw[n] = w;
+      nnext[bi] = nx + 1;
+      fw[bi] = nx + 1 < 16 ? static_cast<float>(nw[bi]) + esimd::slm_scalar_load<float>(kClp + static_cast<uint32_t>(bi * 16 + nx + 1) * 4u) : -INFINITY;
+      if (static_cast<int>(ndep[n]) < D && n < budget) expand(n);  // (the last node's candidates are never asked for)
+      ++n;
+    }
+    esimd::simd<int32_t, 2 * kN> out(0);
+    out.template select<kN - 1, 1>(0) = ntok.template select<kN - 1, 1>(1);
+    out.template select<kN - 1, 1>(kN) = npar.template select<kN - 1, 1>(1);
+    int32_t *o = tree + static_cast<size_t>(s) * kTreeInts;
+    esimd::block_store<int32_t, 1>(o, esimd::simd<int32_t, 1>(n - 1));
+#pragma unroll
+    for (int i = 0; i < 2 * kN; i += 16) esimd::block_store<int32_t, 16>(o + 1 + i, out.template select<16, 1>(i));
+  });
+}
+
 sycl::event df_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *hp, int rank, const bf16 *pred_cb, const bf16 *succ_cb,
                     const int32_t *anchors, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp, const int32_t *sub_map, int sub_map_n,
                     DfTreeNoise tree_noise) {
@@ -909,6 +1176,9 @@ sycl::event df_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys
   constexpr int kParts = 16;
   if (segs < 1 || seg_rows < 2 || segs * seg_rows > kMaxRows || rank % kParts || budget < 1 || budget >= kWideTreeRows)
     throw std::invalid_argument("df_tree: shape");
+  if (df_fast() && cut <= 0.f && rank == 256)
+    return budget < kTreeRows ? df_tree_fast<kTreeRows>(q, segs, seg_rows, keys, hp, pred_cb, succ_cb, anchors, sub_k, sub_s0, budget, tree, inv_temp, sub_map, sub_map_n, tree_noise)
+                              : df_tree_fast<kWideTreeRows>(q, segs, seg_rows, keys, hp, pred_cb, succ_cb, anchors, sub_k, sub_s0, budget, tree, inv_temp, sub_map, sub_map_n, tree_noise);
   if (budget < kTreeRows)
     return df_tree_impl<kTreeRows, DfTreeK>(q, segs, seg_rows, keys, hp, rank, pred_cb, succ_cb, anchors, sub_k, sub_s0, budget, cut, tree, inv_temp, sub_map, sub_map_n, tree_noise);
   return df_tree_impl<kWideTreeRows, DfTreeWideK>(q, segs, seg_rows, keys, hp, rank, pred_cb, succ_cb, anchors, sub_k, sub_s0, budget, cut, tree, inv_temp, sub_map, sub_map_n, tree_noise);
