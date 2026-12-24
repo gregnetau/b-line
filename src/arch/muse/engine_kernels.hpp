@@ -94,6 +94,13 @@ void kv_compact_i8(sycl::queue &q, int8_t *kcache, int8_t *vcache, float *kscale
 void kv_compact_i4(sycl::queue &q, uint8_t *kcache, uint8_t *vcache, uint32_t *kscale, uint32_t *vscale,
                    int kv_heads, int head_dim, int ring_pages, int64_t pos0, const int32_t *path_d, int keep,
                    int slot_id = 0, int slot_pages = 0);
+// kv_compact_i4 for every layer in one launch (tab: device-readable, one entry per layer).
+struct KvCompactLayer {
+  uint8_t *k, *v;
+  uint32_t *ks, *vs;
+  int32_t ring_pages, slot_pages;
+};
+void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id);
 
 // The gated output: attn[i] = bf16(bf16(attn[i]) * bf16(sigmoid(bf16(gate[i])))) (the gqa merge's rounding points, the
 // gate from the separate gate_proj fp32 output).

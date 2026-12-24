@@ -854,6 +854,7 @@ struct EngineModel::Impl {
     }
   };
   mutable ProfAcc p_dec{}, p_ver{};
+  std::array<gpu::KvCompactLayer *, 4> compact_tab{};  // per card: every layer's KV of kv_compact_i4_layers (fixed after load)
 
   Impl(Fabric &f, const std::string &dir, const EngineOptions &o) : fab(f), opts(o), ck(model::Checkpoint::open(dir, false)), model_dir(dir) {
     cfg = Config::load(dir);
@@ -3861,6 +3862,19 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
           int32_t *pd = S.path_d + static_cast<size_t>(i) * 16;
           for (int r = 0; r < x.n; ++r) ph[r] = static_cast<int32_t>(x.path[r]);
           qc.memcpy(pd, ph, static_cast<size_t>(x.n) * sizeof(int32_t));
+          static const bool one_launch = [] { const char *e = std::getenv("XEN_MUSE_COMPACT1"); return !e || std::string(e) != "0"; }();
+          if (impl_->kv_i4 && one_launch) {
+            auto &tab = impl_->compact_tab[static_cast<size_t>(c)];
+            if (!tab) {
+              const size_t NL = static_cast<size_t>(impl_->cfg.layers);
+              std::vector<gpu::KvCompactLayer> t(NL);
+              for (size_t l = 0; l < NL; ++l)
+                t[l] = {S.kv_k4[l], S.kv_v4[l], S.kv_ks4[l], S.kv_vs4[l], S.ring_pages[l], S.slot_pages[l]};
+              tab = impl_->alloc<gpu::KvCompactLayer>(c, NL);
+              qc.memcpy(tab, t.data(), NL * sizeof(t[0])).wait();
+            }
+            gpu::kv_compact_i4_layers(qc, tab, impl_->cfg.layers, KVHl, p0, pd, x.n, slot);
+          } else
           for (int l = 0; l < impl_->cfg.layers; ++l) {
             const int spg = S.slot_pages[static_cast<size_t>(l)];
             if (impl_->kv_i4)

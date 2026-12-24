@@ -1026,6 +1026,34 @@ void kv_compact_i4(sycl::queue &q, uint8_t *kcache, uint8_t *vcache, uint32_t *k
   });
 }
 
+class KvCompactI4LayersK;
+void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id) {
+  if (keep <= 1 || layers < 1) return;
+  q.parallel_for<KvCompactI4LayersK>(sycl::nd_range<1>(static_cast<size_t>(layers) * kv_heads * 64, 64), [=](sycl::nd_item<1> it) {
+    const int gi = static_cast<int>(it.get_group(0)), kh = gi % kv_heads;
+    const int tid = static_cast<int>(it.get_local_id(0));
+    const KvCompactLayer t = tab[gi / kv_heads];
+    const int64_t page_base = static_cast<int64_t>(slot_id) * t.slot_pages;
+    for (int r = 0; r < keep; ++r) {
+      const int src_r = path_d[r];
+      if (src_r != r) {
+        const int64_t sp = pos0 + src_r, dp = pos0 + r;
+        const int64_t spg = page_base + (t.ring_pages > 0 ? ((sp >> 6) % t.ring_pages) : (sp >> 6));
+        const int64_t dpg = page_base + (t.ring_pages > 0 ? ((dp >> 6) % t.ring_pages) : (dp >> 6));
+        const size_t ss = (static_cast<size_t>(spg) * kv_heads + kh) * 64 + static_cast<size_t>(sp & 63);
+        const size_t ds = (static_cast<size_t>(dpg) * kv_heads + kh) * 64 + static_cast<size_t>(dp & 63);
+        t.k[ds * 64 + tid] = t.k[ss * 64 + tid];
+        t.v[ds * 64 + tid] = t.v[ss * 64 + tid];
+        if (tid < 2) {
+          t.ks[ds * 2 + tid] = t.ks[ss * 2 + tid];
+          t.vs[ds * 2 + tid] = t.vs[ss * 2 + tid];
+        }
+      }
+      sycl::group_barrier(it.get_group());
+    }
+  });
+}
+
 // ---- gated output (the gqa merge's rounding points) -----------------------------------------------------------------
 namespace {
 class GateApplyK;
