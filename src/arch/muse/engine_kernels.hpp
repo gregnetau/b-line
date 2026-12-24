@@ -83,6 +83,13 @@ void qk_prep_i4(sycl::queue &q, const float *q_in, const float *k_in, const floa
                 int ld_q = 0, int ld_k = 0, int ld_v = 0,
                 int slot_id = 0, int slot_pages = 0,
                 const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr);
+void qk_prep_i4(sycl::queue &q, const bf16 *q_in, const bf16 *k_in, const bf16 *v_in, bf16 *q_out, uint8_t *kcache, uint8_t *vcache,
+                uint32_t *kscale, uint32_t *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
+                float qk_scale, float eps, bool rope, int ring_pages,
+                const int32_t *pos_word = nullptr, const int32_t *tree_depths = nullptr,
+                int ld_q = 0, int ld_k = 0, int ld_v = 0,
+                int slot_id = 0, int slot_pages = 0,
+                const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr);
 
 // Compact accepted draft-tree KV rows from physical slots pos0 + path_d[r] into contiguous pos0 + r (r = 0..keep-1).
 // path_d must be strictly increasing (r <= path_d[r]), so sequential forward copy per kv_head is race-free.
@@ -107,6 +114,8 @@ void gate_apply_unrot128_strided(sycl::queue &q, bf16 *attn, const float *gate, 
 // Fused unrotate + sigmoid gate + QAT g256 int8 activation prequantization (2 x 128-dim heads per 256-elem QAT group).
 void gate_apply_unrot128_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
                                               int8_t *aq, float *sa, bf16 *rs_bf16);
+void gate_apply_unrot128_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const bf16 *gate, int rows, int cols, int ld_gate,
+                                              int8_t *aq, float *sa, bf16 *rs_bf16);
 
 // out[r] = argmax_j logits[r][j], the lowest index on ties (std::max_element's pick); logits fp32 [rows][n].
 void argmax_rows(sycl::queue &q, const float *logits, int rows, int n, int32_t *out);
@@ -117,6 +126,7 @@ void argmax_val_rows(sycl::queue &q, const float *logits, int rows, int n, int32
 // h = bf16(silu(bf16(g)) * bf16(u)) from the fp32 [rows][2 inter] gate | up projection.
 void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h);
 void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16);
+void swiglu_qat_prequant(sycl::queue &q, const bf16 *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16);
 // The same with the QAT g256 correction of the gate | up matmul added first (XEN_MUSE_QAT_CORR_FUSE): gu holds the main
 // s8 x s4 product only; g, u += sum_i rs_in[r][i] corr[i][col] (fp32, i ascending over ng_in_pad), rs_in [rows][ng_in_pad],
 // corr [ng_in_pad][2 inter] (onednn_qat_g256_repack's). rs_in must not alias rs_bf16.

@@ -516,8 +516,8 @@ QatPfProf &qat_prof() {
   return p;
 }
 
-dnnl::matmul &prim_qat_main(Dev &d, int m, int n, int k, int ldc) {
-  const std::string kk = key("qat_main", {m, n, k, ldc});
+dnnl::matmul &prim_qat_main(Dev &d, int m, int n, int k, int ldc, bool b16 = false) {  // b16: bf16 out, added onto the correction already there
+  const std::string kk = key(b16 ? "qat_main_b16" : "qat_main", {m, n, k, ldc});
   auto it = d.prims.find(kk);
   if (it != d.prims.end()) return it->second;
   dnnl::primitive_attr attr;
@@ -528,7 +528,12 @@ dnnl::matmul &prim_qat_main(Dev &d, int m, int n, int k, int ldc) {
   attr.set_scales(DNNL_ARG_WEIGHTS, 3, {256, 1}, dt::f16);
   const dnnl::memory::desc smd({m, k}, dt::s8, tag::ab);
   const dnnl::memory::desc wmd({k, n}, dt::s4, tag::ba);
-  const dnnl::memory::desc dmd({m, n}, dt::f32, dnnl::memory::dims{ldc, 1});
+  const dnnl::memory::desc dmd({m, n}, b16 ? dt::bf16 : dt::f32, dnnl::memory::dims{ldc, 1});
+  if (b16) {
+    dnnl::post_ops po;
+    po.append_sum(1.0f);
+    attr.set_post_ops(po);
+  }
   dnnl::matmul::primitive_desc pd(d.eng, smd, wmd, dmd, attr);
   return d.prims.emplace(kk, dnnl::matmul(pd)).first->second;
 }
@@ -544,18 +549,20 @@ dnnl::matmul &prim_bf16_nk(Dev &d, int m, int n, int k, int ldc) {
   return d.prims.emplace(kk, dnnl::matmul(pd)).first->second;
 }
 
-dnnl::matmul &prim_qat_corr(Dev &d, int m, int n, int ng, int ldc) {
-  const std::string kk = key("qat_corr", {m, n, ng, ldc});
+dnnl::matmul &prim_qat_corr(Dev &d, int m, int n, int ng, int ldc, bool b16 = false) {  // b16: bf16 out, written (not added)
+  const std::string kk = key(b16 ? "qat_corr_b16" : "qat_corr", {m, n, ng, ldc});
   auto it = d.prims.find(kk);
   if (it != d.prims.end()) return it->second;
   dnnl::primitive_attr attr;
   attr.set_deterministic(true);  // see prim_qat_main
-  dnnl::post_ops po;
-  po.append_sum(1.0f);
-  attr.set_post_ops(po);
+  if (!b16) {
+    dnnl::post_ops po;
+    po.append_sum(1.0f);
+    attr.set_post_ops(po);
+  }
   const dnnl::memory::desc smd({m, ng}, dt::bf16, tag::ab);
   const dnnl::memory::desc wmd({ng, n}, dt::bf16, tag::ab);
-  const dnnl::memory::desc dmd({m, n}, dt::f32, dnnl::memory::dims{ldc, 1});
+  const dnnl::memory::desc dmd({m, n}, b16 ? dt::bf16 : dt::f32, dnnl::memory::dims{ldc, 1});
   dnnl::matmul::primitive_desc pd(d.eng, smd, wmd, dmd, attr);
   return d.prims.emplace(kk, dnnl::matmul(pd)).first->second;
 }
@@ -697,6 +704,28 @@ sycl::event onednn_qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8
     p.gemm_calls += 1;
   }
   return ev;
+}
+
+sycl::event onednn_qat_g256_gemm_b16(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const bf16 *rs_bf16, const uint8_t *w_ba_s4,
+                                     const sycl::half *s256, const bf16 *corr_bf16, bf16 *out, int ldc) {
+  if (n % 16 || k % 256) throw std::invalid_argument("onednn_qat_g256_gemm_b16: n % 16, k % 256");
+  const int ng = k / 256, ng_pad = qat_ng_pad(k);
+  std::lock_guard<std::mutex> lk(g_mu);
+  Dev &d = dev_of(q);
+  auto mk = [&](const dnnl::memory::desc &md, const void *ptr) {
+    return dnnl::sycl_interop::make_memory(md, d.eng, dnnl::sycl_interop::memory_kind::usm, const_cast<void *>(ptr));
+  };
+  const dnnl::memory dst = mk(dnnl::memory::desc({m, n}, dt::bf16, dnnl::memory::dims{ldc, 1}), out);
+  std::unordered_map<int, dnnl::memory> ac{{DNNL_ARG_SRC, mk(dnnl::memory::desc({m, ng_pad}, dt::bf16, tag::ab), rs_bf16)},
+                                           {DNNL_ARG_WEIGHTS, mk(dnnl::memory::desc({ng_pad, n}, dt::bf16, tag::ab), corr_bf16)},
+                                           {DNNL_ARG_DST, dst}};
+  dnnl::sycl_interop::execute(prim_qat_corr(d, m, n, ng_pad, ldc, true), d.st, ac);
+  std::unordered_map<int, dnnl::memory> am{{DNNL_ARG_SRC, mk(dnnl::memory::desc({m, k}, dt::s8, tag::ab), aq)},
+                                           {DNNL_ARG_WEIGHTS, mk(dnnl::memory::desc({k, n}, dt::s4, tag::ba), w_ba_s4)},
+                                           {DNNL_ARG_DST, dst},
+                                           {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, mk(dnnl::memory::desc({m, ng}, dt::f32, tag::ab), sa)},
+                                           {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, mk(dnnl::memory::desc({ng, n}, dt::f16, tag::ab), s256)}};
+  return dnnl::sycl_interop::execute(prim_qat_main(d, m, n, k, ldc, true), d.st, am);
 }
 
 sycl::event onednn_bf16_gemm(sycl::queue &q, int m, int n, int k, const bf16 *a, const bf16 *b_nk, float *out, int ldc) {

@@ -74,6 +74,11 @@ sycl::event onednn_qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8
                                  float *out, int ldc, bool with_corr = true);
 void onednn_qat_g256_prof_dump();
 
+// onednn_qat_g256_gemm with a bf16 output: the correction is written first (rounded), the main matmul adds onto it in fp32 and rounds once.
+sycl::event onednn_qat_g256_gemm_b16(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const sycl::ext::oneapi::bfloat16 *rs_bf16,
+                                     const uint8_t *w_ba_s4, const sycl::half *s256, const sycl::ext::oneapi::bfloat16 *corr_bf16,
+                                     sycl::ext::oneapi::bfloat16 *out, int ldc);
+
 // BF16 x BF16 -> F32 GEMM on oneDNN XMX: A[m, k] row-major, B[n, k] row-major (tag::ba), out[m, ldc] f32.
 sycl::event onednn_bf16_gemm(sycl::queue &q, int m, int n, int k, const sycl::ext::oneapi::bfloat16 *a,
                              const sycl::ext::oneapi::bfloat16 *b_nk, float *out, int ldc);

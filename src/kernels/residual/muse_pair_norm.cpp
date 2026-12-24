@@ -232,8 +232,8 @@ inline esimd::simd<uint32_t, kRsWords> rs_take(uint32_t *slot, uint64_t wait_cyc
   rs_store(slot, esimd::simd<uint32_t, kRsWords>(kPairMailEmpty));
   return got;
 }
-struct MuseRsQuantK;
-struct MuseRsSumK;
+template <class T> struct MuseRsQuantK;
+template <class T> struct MuseRsSumK;
 struct MuseLaneWait3K;
 struct MuseLaneQuantK;
 struct MuseLaneRequantK;
@@ -779,36 +779,40 @@ static void rs_check(int rows, int n, int card) {
   if (rows < 1 || n < 1 || n % 512 != 0 || card < 0 || card > 3 || n / 256 > kMaxGroups) throw std::invalid_argument("muse_rs: shape");
 }
 
-sycl::event muse_rs_quant(sycl::queue &q, const float *part, int rows, int n, int card, uint8_t *send, const sycl::event *dep) {
+template <class T>
+static sycl::event muse_rs_quant_t(sycl::queue &q, const T *part, int rows, int n, int card, uint8_t *send, const sycl::event *dep) {
   rs_check(rows, n, card);
   const int np = n / 4 / 128;
   const size_t rb = muse_lane_stride(n) / 4;
   return q.submit([&](sycl::handler &h) {
     if (dep) h.depends_on(*dep);
-    h.parallel_for<MuseRsQuantK>(sycl::range<1>(static_cast<size_t>(rows) * 3), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+    h.parallel_for<MuseRsQuantK<T>>(sycl::range<1>(static_cast<size_t>(rows) * 3), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
       const int row = static_cast<int>(id[0] / 3), k = static_cast<int>(id[0] % 3), j = k + (k >= card);
-      const float *src = part + static_cast<size_t>(row) * n + static_cast<size_t>(j) * np * 128;
+      const T *src = part + static_cast<size_t>(row) * n + static_cast<size_t>(j) * np * 128;
       uint8_t *b = send + (static_cast<size_t>(j) * rows + row) * rb;
       for (int p = 0; p < np; ++p) {
-        esimd::simd<float, 128> v = esimd::block_load<float, 128>(src + p * 128);
+        esimd::simd<float, 128> v = esimd::simd<float, 128>(esimd::block_load<T, 128>(src + p * 128));
         rs_quant<128>(v, b + p * 128, b + np * 128 + p * 8);
       }
     });
   });
 }
+sycl::event muse_rs_quant(sycl::queue &q, const float *part, int rows, int n, int card, uint8_t *send, const sycl::event *dep) { return muse_rs_quant_t(q, part, rows, n, card, send, dep); }
+sycl::event muse_rs_quant(sycl::queue &q, const bf16 *part, int rows, int n, int card, uint8_t *send, const sycl::event *dep) { return muse_rs_quant_t(q, part, rows, n, card, send, dep); }
 
-sycl::event muse_rs_sum(sycl::queue &q, const float *part, int rows, int n, int card, const uint8_t *recv, uint8_t *out, const sycl::event *dep) {
+template <class T>
+static sycl::event muse_rs_sum_t(sycl::queue &q, const T *part, int rows, int n, int card, const uint8_t *recv, uint8_t *out, const sycl::event *dep) {
   rs_check(rows, n, card);
   const int np = n / 4 / 128;
   const size_t rb = muse_lane_stride(n) / 4;
   return q.submit([&](sycl::handler &h) {
     if (dep) h.depends_on(*dep);
-    h.parallel_for<MuseRsSumK>(sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+    h.parallel_for<MuseRsSumK<T>>(sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
       const int row = static_cast<int>(id[0]);
-      const float *src = part + static_cast<size_t>(row) * n + static_cast<size_t>(card) * np * 128;
+      const T *src = part + static_cast<size_t>(row) * n + static_cast<size_t>(card) * np * 128;
       uint8_t *o = out + (static_cast<size_t>(card) * rows + row) * rb;
       for (int p = 0; p < np; ++p) {
-        esimd::simd<float, 128> v = esimd::block_load<float, 128>(src + p * 128);
+        esimd::simd<float, 128> v = esimd::simd<float, 128>(esimd::block_load<T, 128>(src + p * 128));
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
           const uint8_t *b = recv + (static_cast<size_t>(k + (k >= card)) * rows + row) * rb;
@@ -819,6 +823,8 @@ sycl::event muse_rs_sum(sycl::queue &q, const float *part, int rows, int n, int 
     });
   });
 }
+sycl::event muse_rs_sum(sycl::queue &q, const float *part, int rows, int n, int card, const uint8_t *recv, uint8_t *out, const sycl::event *dep) { return muse_rs_sum_t(q, part, rows, n, card, recv, out, dep); }
+sycl::event muse_rs_sum(sycl::queue &q, const bf16 *part, int rows, int n, int card, const uint8_t *recv, uint8_t *out, const sycl::event *dep) { return muse_rs_sum_t(q, part, rows, n, card, recv, out, dep); }
 
 sycl::event muse_lane_wait3(sycl::queue &q, uint32_t *flags, int card, uint32_t expect, uint32_t *error) {
   if (!flags || !error) throw std::invalid_argument("muse_lane_wait3: null flag / error word");

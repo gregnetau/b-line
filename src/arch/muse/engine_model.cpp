@@ -2411,6 +2411,17 @@ struct EngineModel::Impl {
       // XEN_MUSE_PF_RS=1: the lanes' all-reduce as reduce-scatter + all-gather over the four cards (default: two full pair hops)
       static const bool rs_on = env_on("XEN_MUSE_PF_RS");
       const bool rs_x = rs_on && C == 4 && D % 512 == 0 && !fab.host_staged();
+      // XEN_MUSE_PF_BF16=1: the lanes' GEMMs write bf16 (the same buffers, half used): half the traffic of every output and of its reader
+      static const bool b16_on = env_on("XEN_MUSE_PF_BF16");
+      const bool b16 = b16_on && rs_x && kv_i4;
+      auto wgemm = [&](sycl::queue &q, int c, int r0, int m, const QatMat &w, float *base, int ld) {
+        if (b16)
+          kernels::onednn_qat_g256_gemm_b16(q, gemm_rows(m, r0), w.n, w.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.w, w.s, w.corr,
+                                                        reinterpret_cast<bf16 *>(base) + static_cast<size_t>(r0) * ld, ld);
+        else
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.n, w.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.w, w.s, w.corr,
+                                                    base + static_cast<size_t>(r0) * ld, ld);
+      };
       auto rs_send = [&](int c, int hop, int i, int r0, int m, uint32_t use, const uint8_t *src, sycl::event e) {
         LaneCard &L = lx[static_cast<size_t>(c)];
         const int par = static_cast<int>(use & 1u);
@@ -2427,7 +2438,9 @@ struct EngineModel::Impl {
         CardState &S = cs[static_cast<size_t>(c)];
         if (rs_x) {
           LaneCard &L = lx[static_cast<size_t>(c)];
-          sycl::event e = kernels::muse_rs_quant(fab.compute(static_cast<size_t>(c)), S.o_f + static_cast<size_t>(r0) * D, m, D, c,
+          sycl::event e = b16 ? kernels::muse_rs_quant(fab.compute(static_cast<size_t>(c)), reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D, c,
+                                                 L.send1 + static_cast<size_t>(r0) * B, L.have1[i] ? &L.ev1[i] : nullptr)
+                                                 : kernels::muse_rs_quant(fab.compute(static_cast<size_t>(c)), S.o_f + static_cast<size_t>(r0) * D, m, D, c,
                                                  L.send1 + static_cast<size_t>(r0) * B, L.have1[i] ? &L.ev1[i] : nullptr);
           L.ev1[i] = rs_send(c, 0, i, r0, m, use, L.send1, e);
           L.have1[i] = true;
@@ -2450,7 +2463,9 @@ struct EngineModel::Impl {
         const uint32_t val = use % 4094u + 1u;
         if (rs_x) {
           kernels::muse_lane_wait3(q, L.flags + rs_flag_off(0, par, i, 0), c, val, lane_err(c));
-          sycl::event e = kernels::muse_rs_sum(q, S.o_f + static_cast<size_t>(r0) * D, m, D, c, L.recv1[par] + static_cast<size_t>(r0) * B,
+          sycl::event e = b16 ? kernels::muse_rs_sum(q, reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D, c, L.recv1[par] + static_cast<size_t>(r0) * B,
+                                               L.send2 + static_cast<size_t>(r0) * B, L.have2[i] ? &L.ev2[i] : nullptr)
+                                                 : kernels::muse_rs_sum(q, S.o_f + static_cast<size_t>(r0) * D, m, D, c, L.recv1[par] + static_cast<size_t>(r0) * B,
                                                L.send2 + static_cast<size_t>(r0) * B, L.have2[i] ? &L.ev2[i] : nullptr);
           L.ev2[i] = rs_send(c, 1, i, r0, m, use, L.send2, e);
           L.have2[i] = true;
@@ -2507,19 +2522,22 @@ struct EngineModel::Impl {
                 const int gi = kvqsa->global_index(l);
                 if (gi >= 0) kvqsa->prefill_keys(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D);
               }
-              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.qkvg4.n, w.qkvg4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr,
-                                            S.qkvg_f + static_cast<size_t>(r0) * QKVGl_w, QKVGl_w);
+              wgemm(q, c, r0, m, w.qkvg4, S.qkvg_f, QKVGl_w);
               break;
             }
             case 1: {
               const float *q_ptr = S.qkvg_f + static_cast<size_t>(r0) * QKVGl_w;
+              const bf16 *q_b16 = reinterpret_cast<const bf16 *>(S.qkvg_f) + static_cast<size_t>(r0) * QKVGl_w;
               const float *k_ptr = q_ptr + QDl, *v_ptr = q_ptr + QDl + KVDl;
               bf16 *qb = S.q_b + static_cast<size_t>(r0) * QDl, *ab = S.attn_b + static_cast<size_t>(r0) * QDl;
               const int spg = S.slot_pages[static_cast<size_t>(l)];
               const int sid = sp.slot0;
               const int32_t *posw = lx[static_cast<size_t>(c)].pos + i;
               if (kv_i4)
-                gpu::qk_prep_i4(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)], S.kv_ks4[static_cast<size_t>(l)],
+                b16 ? gpu::qk_prep_i4(q, q_b16, q_b16 + QDl, q_b16 + QDl + KVDl, qb, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)], S.kv_ks4[static_cast<size_t>(l)],
+                                S.kv_vs4[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
+                                S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr)
+                    : gpu::qk_prep_i4(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)], S.kv_ks4[static_cast<size_t>(l)],
                                 S.kv_vs4[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
                                 S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr);
               else if (kv_i8)
@@ -2553,26 +2571,25 @@ struct EngineModel::Impl {
               kernels::gqa_attn_fa_muse(q, as, m, gc, posw, reinterpret_cast<const kernels::gqa_bf16 *>(qb), reinterpret_cast<kernels::gqa_bf16 *>(ab), local,
                                         nullptr, nullptr, 0, nullptr, nullptr);
               if (kv_i4)
-                gpu::gate_apply_unrot128_strided_qat_prequant(q, ab, q_ptr + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0));
+                b16 ? gpu::gate_apply_unrot128_strided_qat_prequant(q, ab, q_b16 + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0))
+                    : gpu::gate_apply_unrot128_strided_qat_prequant(q, ab, q_ptr + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0));
               else
                 gpu::gate_apply_strided_qat_prequant(q, ab, q_ptr + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0));
               break;
             }
             case 2:
-              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.o4.n, w.o4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.o4.w, w.o4.s, w.o4.corr,
-                                            S.o_f + static_cast<size_t>(r0) * D, D);
+              wgemm(q, c, r0, m, w.o4, S.o_f, D);
               send1(c, i, r0, m, use);
               break;
             case 3: mid(c, i, r0, m, use); break;
             case 4: tail(c, i, r0, m, use, LaneTail{w.post_attn, w.pre_ffn, true, true, false}); break;
             case 5:
-              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.mlp_gu4.n, w.mlp_gu4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr,
-                                            S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, 2 * Il_c);
-              gpu::swiglu_qat_prequant(q, S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, Il_c, m, aqp(c, r0), sap(c, r0), rsp(c, r0));
+              wgemm(q, c, r0, m, w.mlp_gu4, S.gu_f, 2 * Il_c);
+              b16 ? gpu::swiglu_qat_prequant(q, reinterpret_cast<const bf16 *>(S.gu_f) + static_cast<size_t>(r0) * 2 * Il_c, Il_c, m, aqp(c, r0), sap(c, r0), rsp(c, r0))
+                                      : gpu::swiglu_qat_prequant(q, S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, Il_c, m, aqp(c, r0), sap(c, r0), rsp(c, r0));
               break;
             case 6:
-              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.down4.n, w.down4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.down4.w, w.down4.s, w.down4.corr,
-                                            S.o_f + static_cast<size_t>(r0) * D, D);
+              wgemm(q, c, r0, m, w.down4, S.o_f, D);
               send1(c, i, r0, m, use);
               break;
             case 7: mid(c, i, r0, m, use); break;

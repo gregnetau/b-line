@@ -16,6 +16,7 @@ inline float bf16_round(float f) {
   u &= 0xffff0000u;
   return __builtin_bit_cast(float, u);
 }
+inline float bf16_round(bf16 v) { return static_cast<float>(v); }
 inline float b2f(bf16 v) { return static_cast<float>(v); }
 inline bf16 f2b(float v) { return bf16(v); }
 inline float sigmoidf(float x) { return 1.f / (1.f + sycl::exp(-x)); }
@@ -125,7 +126,7 @@ class PostNormAddRmsBf16K;
 class PostNormAddRmsBf16VecK;
 class GateApplyStridedK;
 class GateApplyStridedQatPrequantK;
-class SwiGluQatPrequantK;
+template <class T> class SwiGluQatPrequantK;
 class SwiGluQatPrequantCorrK;
 }
 
@@ -738,9 +739,10 @@ void qk_prep_i8(sycl::queue &q, const float *q_in, const float *k_in, const floa
 
 // ---- Q/K per-head norm, RoPE (local only), randomized Hadamard H_128*D, and asymmetric g64 int4 KV write -----------
 namespace {
-class QkPrepI4K;
+template <class T> class QkPrepI4K;
 }
-void qk_prep_i4(sycl::queue &q, const float *q_in, const float *k_in, const float *v_in, bf16 *q_out, uint8_t *kcache, uint8_t *vcache,
+template <class T>
+static void qk_prep_i4_t(sycl::queue &q, const T *q_in, const T *k_in, const T *v_in, bf16 *q_out, uint8_t *kcache, uint8_t *vcache,
                 uint32_t *kscale, uint32_t *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
                 float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
                 int ld_q, int ld_k, int ld_v,
@@ -753,7 +755,7 @@ void qk_prep_i4(sycl::queue &q, const float *q_in, const float *k_in, const floa
   const int64_t stride_v = ld_v > 0 ? ld_v : static_cast<int64_t>(kv_heads) * 128;
   q.submit([&](sycl::handler &cgh) {
     sycl::local_accessor<float, 1> smem(sycl::range<1>(128), cgh);
-    cgh.parallel_for<QkPrepI4K>(sycl::nd_range<1>(static_cast<size_t>(rows) * groups * half, half), [=](sycl::nd_item<1> it) {
+    cgh.parallel_for<QkPrepI4K<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * groups * half, half), [=](sycl::nd_item<1> it) {
       const int tid = static_cast<int>(it.get_local_id(0));
       const int64_t gid = static_cast<int64_t>(it.get_group(0));
       const int hi = static_cast<int>(gid % groups);
@@ -773,7 +775,7 @@ void qk_prep_i4(sycl::queue &q, const float *q_in, const float *k_in, const floa
       const int64_t page_in_slot = ring_pages > 0 ? ((pos >> 6) % ring_pages) : (pos >> 6);
       const int64_t page = static_cast<int64_t>(slot) * slot_pages + page_in_slot;
       const int off = static_cast<int>(pos & 63);
-      const float *src = hi < heads ? (q_in + static_cast<int64_t>(row) * stride_q + static_cast<int64_t>(hi) * 128)
+      const T *src = hi < heads ? (q_in + static_cast<int64_t>(row) * stride_q + static_cast<int64_t>(hi) * 128)
                                     : (k_in + static_cast<int64_t>(row) * stride_k + static_cast<int64_t>(hi - heads) * 128);
       const float a = bf16_round(src[tid]), b = bf16_round(src[tid + half]);
       smem[tid] = a * a + b * b;
@@ -867,7 +869,7 @@ void qk_prep_i4(sycl::queue &q, const float *q_in, const float *k_in, const floa
         quant_store_g64(kcache + tok_idx * 64, kscale + tok_idx * 2);
 
         sycl::group_barrier(it.get_group());
-        const float *vsrc = v_in + static_cast<int64_t>(row) * stride_v + static_cast<int64_t>(kh) * 128;
+        const T *vsrc = v_in + static_cast<int64_t>(row) * stride_v + static_cast<int64_t>(kh) * 128;
         const float v0 = bf16_round(vsrc[tid]), v1 = bf16_round(vsrc[tid + half]);
         smem[tid] = v0 * rot128_sign(tid);
         smem[tid + half] = v1 * rot128_sign(tid + half);
@@ -878,6 +880,16 @@ void qk_prep_i4(sycl::queue &q, const float *q_in, const float *k_in, const floa
     });
   });
 }
+void qk_prep_i4(sycl::queue &q, const float *q_in, const float *k_in, const float *v_in, bf16 *q_out, uint8_t *kcache, uint8_t *vcache,
+                uint32_t *kscale, uint32_t *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
+                float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
+                int ld_q, int ld_k, int ld_v,
+                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos) { qk_prep_i4_t(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, head_dim, qk_scale, eps, rope, ring_pages, pos_word, tree_depths, ld_q, ld_k, ld_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos); }
+void qk_prep_i4(sycl::queue &q, const bf16 *q_in, const bf16 *k_in, const bf16 *v_in, bf16 *q_out, uint8_t *kcache, uint8_t *vcache,
+                uint32_t *kscale, uint32_t *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
+                float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
+                int ld_q, int ld_k, int ld_v,
+                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos) { qk_prep_i4_t(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, head_dim, qk_scale, eps, rope, ring_pages, pos_word, tree_depths, ld_q, ld_k, ld_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos); }
 
 // ---- argmax rows (per-row pick of the head's fp32 logits) ----------------------------------------------------------
 namespace {
@@ -1030,7 +1042,7 @@ void kv_compact_i4(sycl::queue &q, uint8_t *kcache, uint8_t *vcache, uint32_t *k
 namespace {
 class GateApplyK;
 class GateApplyUnrot128StridedK;
-class GateApplyUnrot128StridedQatPrequantK;
+template <class T> class GateApplyUnrot128StridedQatPrequantK;
 }
 void gate_apply(sycl::queue &q, bf16 *attn, const float *gate, int n) {
   q.parallel_for<GateApplyK>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) {
@@ -1148,7 +1160,8 @@ void gate_apply_unrot128_strided(sycl::queue &q, bf16 *attn, const float *gate, 
   });
 }
 
-void gate_apply_unrot128_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
+template <class T>
+static void gate_apply_unrot128_strided_qat_prequant_t(sycl::queue &q, const bf16 *attn, const T *gate, int rows, int cols, int ld_gate,
                                               int8_t *aq, float *sa, bf16 *rs_bf16) {
   if (rows < 1 || cols < 256 || (cols % 256) != 0 || ld_gate < cols)
     throw std::invalid_argument("gate_apply_unrot128_strided_qat_prequant: invalid dims");
@@ -1157,7 +1170,7 @@ void gate_apply_unrot128_strided_qat_prequant(sycl::queue &q, const bf16 *attn, 
   constexpr int kWg = 128;  // 2 x 64-thread halves, one per 128-dim head in the 256-elem QAT group
   q.submit([&](sycl::handler &cgh) {
     sycl::local_accessor<float, 1> smem(sycl::range<1>(256), cgh);
-    cgh.parallel_for<GateApplyUnrot128StridedQatPrequantK>(
+    cgh.parallel_for<GateApplyUnrot128StridedQatPrequantK<T>>(
         sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
           const size_t grp = it.get_group(0);
           const int lid = static_cast<int>(it.get_local_id(0));
@@ -1212,6 +1225,10 @@ void gate_apply_unrot128_strided_qat_prequant(sycl::queue &q, const bf16 *attn, 
         });
   });
 }
+void gate_apply_unrot128_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
+                                              int8_t *aq, float *sa, bf16 *rs_bf16) { gate_apply_unrot128_strided_qat_prequant_t(q, attn, gate, rows, cols, ld_gate, aq, sa, rs_bf16); }
+void gate_apply_unrot128_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const bf16 *gate, int rows, int cols, int ld_gate,
+                                              int8_t *aq, float *sa, bf16 *rs_bf16) { gate_apply_unrot128_strided_qat_prequant_t(q, attn, gate, rows, cols, ld_gate, aq, sa, rs_bf16); }
 
 // ---- SwiGLU + softcap ---------------------------------------------------------------------------------------------
 namespace {
@@ -1237,20 +1254,21 @@ void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h) {
   });
 }
 
-void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16) {
+template <class T>
+static void swiglu_qat_prequant_t(sycl::queue &q, const T *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16) {
   if (rows < 1 || inter < 256 || (inter % 256) != 0)
     throw std::invalid_argument("swiglu_qat_prequant: invalid dims");
   const int ng = inter / 256;
   const int ng_pad = (ng + 15) & ~15;
   constexpr int kWg = 64;
-  q.parallel_for<SwiGluQatPrequantK>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
+  q.parallel_for<SwiGluQatPrequantK<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
     const size_t grp = it.get_group(0);
     const int lid = static_cast<int>(it.get_local_id(0));
     const int r = static_cast<int>(grp / ng);
     const int g = static_cast<int>(grp % ng);
     const int col0 = g * 256 + lid * 4;
     const size_t row_off2 = static_cast<size_t>(r) * (static_cast<size_t>(2) * inter);
-    float gtmp[4], utmp[4];
+    T gtmp[4], utmp[4];
     std::memcpy(gtmp, gu + row_off2 + col0, sizeof(gtmp));
     std::memcpy(utmp, gu + row_off2 + inter + col0, sizeof(utmp));
     float v[4];
@@ -1287,6 +1305,8 @@ void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, i
     }
   });
 }
+void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16) { swiglu_qat_prequant_t(q, gu, inter, rows, aq, sa, rs_bf16); }
+void swiglu_qat_prequant(sycl::queue &q, const bf16 *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16) { swiglu_qat_prequant_t(q, gu, inter, rows, aq, sa, rs_bf16); }
 
 void swiglu_qat_prequant_corr(sycl::queue &q, const float *gu, int inter, int rows, const bf16 *rs_in, int ng_in_pad, const bf16 *corr,
                               int8_t *aq, float *sa, bf16 *rs_bf16) {
