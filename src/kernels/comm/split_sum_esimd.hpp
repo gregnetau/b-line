@@ -85,7 +85,7 @@ inline uint64_t wait_flag_line_quad(const uint32_t *base, int card, uint32_t seq
       }
       return all;
     };
-    const uint32_t backoff = spin_backoff ? spin_backoff : static_cast<uint32_t>(kQuadPollBackoff);
+    const uint32_t backoff = wire_pause(spin_backoff, static_cast<uint32_t>(kQuadPollBackoff));
     bool ok = all_arrived();
     uint32_t delay = 0;
     while (!ok) {
@@ -106,7 +106,7 @@ inline uint64_t wait_flag_line_quad(const uint32_t *base, int card, uint32_t seq
     for (int s = 0; s < kWireCardsMax; ++s) all = all && (s == card || static_cast<uint32_t>(v[4 * s]) == seq);
     return all;
   };
-  const uint64_t pause = spin_backoff ? static_cast<uint64_t>(spin_backoff) : kQuadPollBackoff;
+  const uint64_t pause = wire_pause(spin_backoff, static_cast<uint32_t>(kQuadPollBackoff));
   esimd::simd<uint32_t, kQuadFlagWords> v = esimd::block_load<uint32_t, kQuadFlagWords>(base, kPeerLd);
   while (!arrived(v)) {
     const uint64_t t1 = esimd::rdtsc();

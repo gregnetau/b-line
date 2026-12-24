@@ -137,6 +137,11 @@ struct OwnerSumCopy {
 // A flag in a wire's spin_backoff: every slot this card polls lies in its own memory (never set on a host-staged fabric). Its uncached loads see
 // the peer's stores without the system fence, which costs a few us per hop; the fence stays wherever the flag is not set.
 inline constexpr uint32_t kWireLocalSlots = 1u << 31;
+// A wire's spin_backoff as a pause in GT cycles (without the flag); `none` where it is 0.
+inline constexpr uint32_t wire_pause(uint32_t spin_backoff, uint32_t none) {
+  const uint32_t p = spin_backoff & ~kWireLocalSlots;
+  return p ? p : none;
+}
 
 struct PairWire {
   uint32_t *inbox = nullptr;       // this card's (peer-written), 2 x 8 x n_max words

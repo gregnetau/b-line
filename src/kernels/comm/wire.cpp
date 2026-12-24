@@ -1037,7 +1037,7 @@ inline void wait_copy_sources(const uint32_t *lines, unsigned from, uint32_t wan
       }
       return all;
     };
-    const uint32_t backoff = spin_backoff ? spin_backoff : static_cast<uint32_t>(split::kQuadPollBackoff);
+    const uint32_t backoff = wire_pause(spin_backoff, static_cast<uint32_t>(split::kQuadPollBackoff));
     bool ok = all_arrived();
     uint32_t delay = 0;
     while (!ok) {
@@ -1061,7 +1061,7 @@ inline void wait_copy_sources(const uint32_t *lines, unsigned from, uint32_t wan
     }
     return all;
   };
-  const uint64_t pause = spin_backoff ? static_cast<uint64_t>(spin_backoff) : split::kQuadPollBackoff;
+  const uint64_t pause = wire_pause(spin_backoff, static_cast<uint32_t>(split::kQuadPollBackoff));
   esimd::simd<uint32_t, kWords> v = esimd::block_load<uint32_t, kWords>(lines, split::kPeerLd);
   while (!arrived(v)) {
     const uint64_t t1 = esimd::rdtsc();
