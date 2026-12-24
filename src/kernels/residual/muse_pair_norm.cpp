@@ -2,8 +2,10 @@
 #include "xenithium/kernels/residual/muse_pair_norm.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <stdexcept>
+#include <string>
 #include <string>
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -273,7 +275,10 @@ sycl::event launch_fused(
     bf16 *qat_rs,
     int ng_pad,
     const uint8_t *lane_own,
-    const uint8_t *lane_peer) {
+    const uint8_t *lane_peer,
+    const QatCorrIn &cin = {}) {
+  const bf16 *const c_rs = cin.rs, *const c_w = cin.corr;
+  const int c_ng = cin.ng, c_pad = cin.ng_pad, c_ld = cin.ld;
   constexpr bool kHasWire = (WIRE_MODE != 0 && WIRE_MODE != 4 && WIRE_MODE != 5);
   const int ng = n / kGroupCols;
   uint32_t *const wire_inbox = (kHasWire && !QUAD) ? wire->inbox : nullptr;
@@ -291,11 +296,16 @@ sycl::event launch_fused(
   const size_t at0 = kHasWire ? static_cast<size_t>(parity & 1) * static_cast<size_t>(wire->rows_max) : 0ull;
   const int wire_n_max = kHasWire ? wire->n_max : 0;
 
+  // XEN_MUSE_FAST_HELPERS=1: the QAT scales and row sums of a row go through SLM and one item writes them in blocks (a 4- and a 2-byte store per item into
+  // shared lines cost about 1 us per launch). The same values.
+  static const bool gather_on = [] { const char *e = std::getenv("XEN_MUSE_FAST_HELPERS"); return e && std::string(e) == "1"; }();
+  const bool gather = gather_on && ng >= 16 && ng <= 32 && ng_pad == 32;
   return q.parallel_for<MusePairNormQatK<WIRE_MODE, DO_QAT, WRITE_XN, QUAD>>(
       sycl::nd_range<1>(static_cast<size_t>(rows) * static_cast<size_t>(ng), static_cast<size_t>(ng)),
       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         // Two disjoint 256-byte SLM banks (bank 0 = ss1, bank 1 = ss2) eliminate any cross-barrier overwrite hazard.
-        esimd::slm_init<2u * kSlmBankBytes + (WIRE_MODE == 6 ? kRsBlocks * kRsCols * 2u : 0u)>();
+        constexpr uint32_t kSumBank = 2u * kSlmBankBytes + (WIRE_MODE == 6 ? kRsBlocks * kRsCols * 2u : 0u);  // the QAT row sums (gather)
+        esimd::slm_init<kSumBank + kSlmBankBytes>();
         const int row = static_cast<int>(it.get_group(0));
         const int g = static_cast<int>(it.get_local_id(0));
         const int c0 = g * kGroupCols;
@@ -318,6 +328,26 @@ sycl::event launch_fused(
 #pragma unroll
             for (int ch = 0; ch < 6; ++ch) v.template select<64, 1>(ch * 64) = esimd::block_load<float, 64>(src + ch * 64);
             v.template select<32, 1>(384) = esimd::block_load<float, 32>(src + 384);
+            if (c_rs) {
+#pragma unroll 1
+              for (int k = 0; k < c_ng; ++k)
+#pragma unroll
+                for (int b = 0; b < 832; b += 208)
+                  esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(c_w + static_cast<size_t>(k) * c_ld + static_cast<size_t>(g) * kRsCols) + b / 4,
+                                                esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
+#pragma unroll 1
+              for (int i0 = 0; i0 < c_ng; i0 += 4) {
+                const esimd::simd<float, 4> x = esimd::simd<bf16, 4>(esimd::block_load<bf16, 4>(c_rs + static_cast<size_t>(row) * c_pad + i0));
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {  // (groups past c_ng are zeros in rs and corr)
+                  const bf16 *cr = c_w + static_cast<size_t>(i0 + k) * c_ld + static_cast<size_t>(g) * kRsCols;
+                  const float xk = x[k];
+#pragma unroll
+                  for (int ch = 0; ch < 3; ++ch) v.template select<128, 1>(ch * 128) += esimd::simd<float, 128>(esimd::simd<bf16, 128>(esimd::block_load<bf16, 128>(cr + ch * 128))) * xk;
+                  v.template select<32, 1>(384) += esimd::simd<float, 32>(esimd::simd<bf16, 32>(esimd::block_load<bf16, 32>(cr + 384))) * xk;
+                }
+              }
+            }
             if (owner != rs_card) {
               rs_store(box[owner] + at + (rs_card * 4 + sub) * kRsWords, rs_pack(v));
               v = rs_unpack(rs_take(mine + hop_words + g * kRsWords, wait_cycles, wire_error, spin_backoff));
@@ -576,11 +606,16 @@ sycl::event launch_fused(
           const float rsum = esimd::reduce<float>(rsum_v, std::plus<>{});
           const float s = amax > 1e-30f ? (amax / 127.0f) : 0.0f;
           const float inv_q = amax > 1e-30f ? (127.0f / amax) : 0.0f;
+          if (gather) {
+            esimd::slm_block_store<float, 1>(static_cast<uint32_t>(g) * 4u, esimd::simd<float, 1>(s));  // bank 0: last read before barrier #2
+            esimd::slm_block_store<float, 1>(kSumBank + static_cast<uint32_t>(g) * 4u, esimd::simd<float, 1>(rsum));
+          } else {
           qat_sa[static_cast<size_t>(row) * static_cast<size_t>(ng) + static_cast<size_t>(g)] = s;
           const size_t rs_row = static_cast<size_t>(row) * static_cast<size_t>(ng_pad);
           qat_rs[rs_row + static_cast<size_t>(g)] = static_cast<bf16>(rsum);
           if (g == 0) {
             for (int gp = ng; gp < ng_pad; ++gp) qat_rs[rs_row + static_cast<size_t>(gp)] = static_cast<bf16>(0.0f);
+          }
           }
 #pragma unroll
           for (int ch = 0; ch < kChunksPerGroup; ++ch) {
@@ -591,6 +626,20 @@ sycl::event launch_fused(
             esimd::simd<int8_t, kChunk> qb = esimd::convert<int8_t>(esimd::convert<int32_t>(qv));
             esimd::block_store<uint32_t, kChunk / 4>(reinterpret_cast<uint32_t *>(qat_aq + base + ch * kChunk),
                                                      qb.template bit_cast_view<uint32_t>().read());
+          }
+          if (gather) {
+            esimd::barrier();
+            if (g == 0) {
+              esimd::simd<float, 32> sv = esimd::slm_block_load<float, 32>(0), rv = esimd::slm_block_load<float, 32>(kSumBank);
+              rv.merge(0.0f, esimd::simd<int32_t, 32>(0, 1) >= ng);
+              esimd::simd<bf16, 32> rb = rv;
+              esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t *>(qat_rs + static_cast<size_t>(row) * 32), rb.template bit_cast_view<uint32_t>().read());
+              float *so = qat_sa + static_cast<size_t>(row) * static_cast<size_t>(ng);
+              esimd::block_store<float, 16>(so, sv.template select<16, 1>(0));
+              // the last 16 of the ng >= 16 floats, overlapping the first block with the same values
+              esimd::simd<uint32_t, 16> at = (esimd::simd<uint32_t, 16>(0, 1) + static_cast<uint32_t>(ng - 16)) * 4u;
+              esimd::block_store<float, 16>(so + ng - 16, esimd::slm_gather<float, 16>(at));
+            }
           }
         }
       });
@@ -616,17 +665,18 @@ sycl::event dispatch_out(
     bf16 *qat_rs,
     int ng_pad,
     const uint8_t *lane_own = nullptr,
-    const uint8_t *lane_peer = nullptr) {
+    const uint8_t *lane_peer = nullptr,
+    const QatCorrIn &corr = {}) {
   const bool do_qat = (qat_aq != nullptr);
   const bool write_xn = (xn_out != nullptr);
   if (do_qat && !write_xn)
     return launch_fused<WIRE_MODE, true, false, QUAD>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                                      xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer);
+                                                      xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, corr);
   if (do_qat && write_xn)
     return launch_fused<WIRE_MODE, true, true, QUAD>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer);
+                                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, corr);
   return launch_fused<WIRE_MODE, false, true, QUAD>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer);
+                                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, corr);
 }
 
 }  // namespace
@@ -648,7 +698,8 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
     int8_t *qat_aq,
     float *qat_sa,
     bf16 *qat_rs,
-    int ng_pad) {
+    int ng_pad,
+    const QatCorrIn &corr) {
   if (rows < 1 || n < kGroupCols || (n % kGroupCols) != 0 || (n / kGroupCols) > kMaxGroups)
     throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: invalid rows=" + std::to_string(rows) + " n=" + std::to_string(n));
   if (!part || !res || !post_gain || !pre_gain)
@@ -666,7 +717,8 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
       // one hop to each block's owner card and one back, where the pair hops send every column twice
       if (wire->i8 && wire->rs && n == kRsBlocks * kRsCols && !wire->quad.hop1_inbox[static_cast<size_t>(wire->quad.card)])
         return dispatch_out<6, true>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
+                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, nullptr, nullptr, corr);
+      if (corr.rs) throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: a fused correction needs the reduce-scatter wire");
       if (wire->i8)
         return dispatch_out<3, true>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
                                      xn_out, qat_aq, qat_sa, qat_rs, ng_pad);

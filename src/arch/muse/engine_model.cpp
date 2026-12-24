@@ -186,6 +186,9 @@ struct EngineModel::Impl {
   // XEN_MUSE_QAT_CORR_FUSE=1 (numerics switch, off by default; TP1): the gate | up matmul's g256 correction rs . corr is
   // added inside the swiglu prequant instead of by a second oneDNN matmul over the fp32 output (one read + write less)
   bool qat_corr_fuse = [] { const char *v = std::getenv("XEN_MUSE_QAT_CORR_FUSE"); return v && std::string(v) == "1"; }();
+  // XEN_MUSE_CORR_IN_READERS=1: a decode step's o projection leaves its g256 correction (4 live groups) to the exchange kernel that reads its output. The other
+  // three matmuls keep theirs in a launch: 20 - 26 groups cost the readers more than the launch does. Four cards, int4 KV, the reduce-scatter wire, fast helpers.
+  bool corr_in_readers = [] { const char *v = std::getenv("XEN_MUSE_CORR_IN_READERS"); return v && std::string(v) == "1" && gpu::fast_helpers(); }();
   bool qat_head = false;
   struct LayerW {
     W4E q, k, v, gate, o, mlp_gu, mlp_down;                 // this card's g32 slice
@@ -240,6 +243,7 @@ struct EngineModel::Impl {
     int8_t *qat_aq = nullptr;
     float *qat_sa = nullptr;
     bf16 *qat_rs = nullptr;
+    bf16 *qat_rs2 = nullptr;  // corr_in_readers: the o projection's input row sums (the gate kernel still reads qat_rs while it writes them)
     bf16 *qat_rs_in = nullptr;  // XEN_MUSE_QAT_CORR_FUSE: the gate | up matmul's input row sums (swiglu reads them while it writes qat_rs)
     char *spill_bounce = nullptr;
     size_t spill_bounce_bytes = 0;
@@ -1879,6 +1883,7 @@ struct EngineModel::Impl {
         S.qat_aq = alloc<int8_t>(c, R * maxK);
         S.qat_sa = alloc<float>(c, R * maxNg);
         S.qat_rs = alloc<bf16>(c, R * maxNgPad);
+        if (corr_in_readers) S.qat_rs2 = alloc<bf16>(c, 32 * maxNgPad);
         if (qat_corr_fuse) S.qat_rs_in = alloc<bf16>(c, R * maxNgPad);
       }
       if (mix_on) {
@@ -2713,6 +2718,17 @@ struct EngineModel::Impl {
         if (do_p && ran_pq) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.prequant_ms += ms(t0, t1); t0 = t1; }
       }
       const int QKVGl = 2 * QDl + 2 * KVDl;
+      const bool cir = [&] {
+        if (!corr_in_readers || C != 4 || !kv_i4 || !fuse_pair_norm || lane_here || !tp_col || debug || rows > 32 || !sp.decode_head) return false;
+        for (int c = 0; c < C; ++c) {
+          const CardState &S = cs[static_cast<size_t>(c)];
+          const LayerW &w = S.layers[static_cast<size_t>(l)];
+          if (!S.qat_rs2 || !S.wire.i8 || !S.wire.rs || S.wire.quad.hop1_inbox[static_cast<size_t>(S.wire.quad.card)] || D != 6656 || !can_qat_qkvg(c, l) || !can_qat_mlp(c, l) || !w.o4.w ||
+              !w.o4.corr || w.o_m.valid())
+            return false;
+        }
+        return true;
+      }();
       for (int c = 0; c < C; ++c) {
         CardState &S = cs[static_cast<size_t>(c)];
         LayerW &w = S.layers[static_cast<size_t>(l)];
@@ -2868,7 +2884,11 @@ struct EngineModel::Impl {
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const bool fused_qkvg = can_qat_qkvg(c, l);
         const bool fused_gate_q = fused_qkvg && w.o4.corr != nullptr && !w.o_m.valid() && !debug && S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
-        if (fused_gate_q) {
+        if (cir) {
+          const int go = QDl + 2 * KVDl;
+          gpu::gate_unrot_fast_f32(q, S.attn_b, S.qkvg_f + go, cnt, QDl, QKVGl, S.qat_aq, S.qat_sa, S.qat_rs2);
+          kernels::onednn_qat_g256_gemm(q, cnt, w.o4.n, w.o4.k, S.qat_aq, S.qat_sa, S.qat_rs2, w.o4.w, w.o4.s, w.o4.corr, S.o_f, D, false);
+        } else if (fused_gate_q) {
           if (kv_i4)
             gpu::gate_apply_unrot128_strided_qat_prequant(q, S.attn_b, S.qkvg_f + QDl + 2 * KVDl, cnt, QDl, QKVGl,
                                                           S.qat_aq, S.qat_sa, S.qat_rs);
@@ -2913,7 +2933,8 @@ struct EngineModel::Impl {
               fab.compute(static_cast<size_t>(c)), S.o_f, tp_col ? &S.wire : nullptr, par,
               S.res, w.post_attn, w.pre_ffn, D, cfg.post_norm_eps, cfg.rms_eps, cnt, true,
               do_qat ? nullptr : S.xn,
-              do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D);
+              do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D,
+              cir ? kernels::QatCorrIn{S.qat_rs2, w.o4.corr, QDl / 256, (QDl / 256 + 15) & ~15, D} : kernels::QatCorrIn{});
         }
         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }
         bool ran_pq = false;
