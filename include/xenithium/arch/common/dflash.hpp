@@ -48,6 +48,7 @@
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/drafter/dflash.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/l2_ahead.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -348,6 +349,7 @@ class DFlash {
   int64_t cap_ = 0;
   int ring_ = 0, fcols_ = 0, ipc_ = 0, hq_ = 0, hkv_ = 0, par_ = 0;
   std::unique_ptr<load::DenseStore> dense_, head_store_;
+  kernels::L2AheadPool ahead_pool_;  // XEN_DF_AHEAD's lists: before the graphs that read them, so freed after
   std::vector<Card> cards_;
   std::vector<size_t> bytes_;
   bf16 *codebook_ = nullptr;  // DSpine: the bridge's codebook bf16 [vocab][code], pinned host (anchor rows)

@@ -2,7 +2,13 @@
 // Xenithium · weights brought into L2 ahead of the matmul that reads them, by a kernel that leaves the memory idle (one that waits for the other cards, or
 // works from registers). Hints only: no value depends on them. A 64-byte prefetch fills 256 bytes of L2 on Xe2, so one message covers 32 columns x 256 bytes.
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <list>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
@@ -32,10 +38,28 @@ struct L2AheadSet {
       }
   }
 };
-// The set in the card's memory, where the kernels read it: as an argument it would push them past the 512-byte payload limit (scripts/esimd-payload-check.py).
-// Equal sets share one copy, and a copy is never changed or freed, so a recorded graph may keep the pointer. An empty set gives nullptr: nothing to prefetch.
-// Written through a queue of its own (q may be recording), and in place when the call returns.
-const L2AheadSet *l2_ahead_put(sycl::queue &q, const L2AheadSet &s);
+// Sets in the cards' memory, where the kernels read them: as an argument a set would push them past the 512-byte payload limit (scripts/esimd-payload-check.py).
+// Owned by the model or drafter whose kernels read them, and freed with it: destroy the pool after its graphs, with the queues that read it idle.
+class L2AheadPool {
+ public:
+  L2AheadPool() = default;
+  L2AheadPool(const L2AheadPool &) = delete;
+  L2AheadPool &operator=(const L2AheadPool &) = delete;
+  ~L2AheadPool();
+  // s on q's card. Equal sets share one copy, and a copy is not changed or freed before the pool is, so a recorded graph may keep the pointer. An empty set
+  // gives nullptr: nothing to prefetch. Written through a queue of its own (q may be recording), and in place when the call returns.
+  const L2AheadSet *put(sycl::queue &q, const L2AheadSet &s);
+
+ private:
+  struct Card {
+    sycl::queue q;
+    std::vector<char *> chunks;
+    size_t used = 0;                                 // sets written, over all chunks
+    std::map<std::string, const L2AheadSet *> sets;  // by their bytes
+  };
+  std::mutex mu_;
+  std::list<Card> cards_;
+};
 
 // cyc16 for a rate in GB/s, at a B60's 2.4 GHz (a faster or slower clock only shifts the pace)
 inline uint32_t l2_ahead_pace(int gb_s) { return static_cast<uint32_t>(16. * 8192 * 2.4 / gb_s); }

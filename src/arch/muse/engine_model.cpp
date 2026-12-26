@@ -300,6 +300,7 @@ struct EngineModel::Impl {
   };
   // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1, graft_active, is_verify)
   using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int, bool, bool>;
+  kernels::L2AheadPool ahead_pool;  // XEN_MUSE_AHEAD's lists: before the graphs that read them, so freed after
   std::map<StepGraphKey, StepGraphEntry> step_graphs;
   bool graphs_on = true;
   bool graphs_logged = false;
@@ -2839,7 +2840,7 @@ struct EngineModel::Impl {
             if (ahead_of(a, w.o4, ahead_b[1], true, 256)) {
               const int kb = static_cast<int>(w.mlp_gu4.k / 2), at = ahead_b[2] / 256 * ahead_b[3], len = (ahead_b[5] / 256 - 1) * ahead_b[3] + 256;
               if (ahead_b[5] >= 256 && at + len <= kb) a.add({w.mlp_gu4.w, kb, static_cast<int>(w.mlp_gu4.n), at, len, ahead_b[3]});
-              ah_o = kernels::l2_ahead_put(q, a);
+              ah_o = ahead_pool.put(q, a);
             }
           }
           kernels::GqaShape as;
@@ -2985,7 +2986,7 @@ struct EngineModel::Impl {
               [&]() -> const kernels::L2AheadSet * {
                 if (!dec_ahead) return nullptr;
                 kernels::L2AheadSet a = ahead_exchange(w.post_attn, w.pre_ffn, S.res, D, cnt, ahead_b[4]);
-                return ahead_of(a, w.mlp_gu4, ahead_b[2], false, ahead_b[3]) ? kernels::l2_ahead_put(fab.compute(static_cast<size_t>(c)), a) : nullptr;
+                return ahead_of(a, w.mlp_gu4, ahead_b[2], false, ahead_b[3]) ? ahead_pool.put(fab.compute(static_cast<size_t>(c)), a) : nullptr;
               }());
         }
         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }
@@ -3121,7 +3122,7 @@ struct EngineModel::Impl {
                 const int32_t *pt = cfg.local[static_cast<size_t>(l + 1)] != 0 ? S.page_table_loc : S.page_table_glob;
                 a.add(kernels::l2_ahead_table(sp.multi_slot ? pt : pt + static_cast<size_t>(sp.slot0) * spg, static_cast<size_t>(spg) * 4));
                 if (sp.multi_slot) a.add(kernels::l2_ahead_table(S.seg_rec_d, static_cast<size_t>(sp.n_segs) * kernels::kSegRec * 4));
-                return kernels::l2_ahead_put(fab.compute(static_cast<size_t>(c)), a);
+                return ahead_pool.put(fab.compute(static_cast<size_t>(c)), a);
               }());
         }
         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }

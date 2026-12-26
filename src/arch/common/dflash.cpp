@@ -935,7 +935,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     // spread over the whole matrix: its tiles are read side by side
     a.add(k::l2_ahead_flat(w, bytes, static_cast<int>(std::max<size_t>(1, bytes / (static_cast<size_t>(kb) * 1024))) * 256));
     if (paced && ahead_kb[2] > 0) a.cyc16 = k::l2_ahead_pace(ahead_kb[2]);
-    return k::l2_ahead_put(q, a);
+    return ahead_pool_.put(q, a);
   };
   auto ahead_dense = [&](sycl::queue &q, const k::DenseWeights &d) { return ahead_mat(q, d.w, d.w ? d.bytes() : 0, ahead_kb[0], true); };
   auto reduce = [&](Card &cd, sycl::queue &q, int rows, int parity, bf16 *Card::*out, const k::L2AheadSet *ahead = nullptr) {

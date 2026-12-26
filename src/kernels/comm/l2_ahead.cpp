@@ -1,11 +1,8 @@
-// Xenithium · l2_ahead_put: the prefetch lists of l2_ahead.hpp in device memory.
+// Xenithium · L2AheadPool: the prefetch lists of l2_ahead.hpp in device memory.
 #include "xenithium/kernels/l2_ahead.hpp"
 
 #include <cstring>
-#include <map>
-#include <mutex>
 #include <new>
-#include <string>
 #include <utility>
 
 namespace xenithium::kernels {
@@ -14,38 +11,38 @@ namespace {
 constexpr size_t kSlot = 320, kChunkSlots = 256;  // a set (264 bytes) on 64-byte lines
 static_assert(sizeof(L2AheadSet) <= kSlot);
 
-struct Pool {
-  sycl::queue q;
-  char *at = nullptr;
-  size_t left = 0;
-  std::map<std::string, const L2AheadSet *> sets;  // by their bytes
-};
-
 }  // namespace
 
-const L2AheadSet *l2_ahead_put(sycl::queue &q, const L2AheadSet &s) {
+L2AheadPool::~L2AheadPool() {
+  for (Card &p : cards_)
+    for (char *m : p.chunks) try {
+        sycl::free(m, p.q);
+      } catch (...) {  // the device is gone: so is its memory
+      }
+}
+
+const L2AheadSet *L2AheadPool::put(sycl::queue &q, const L2AheadSet &s) {
   if (!s.a[0].w) return nullptr;
-  static std::mutex mu;
-  static auto *pools = new std::map<std::pair<size_t, size_t>, Pool>;  // by (context, device); lives as long as the process
-  const std::lock_guard<std::mutex> lock(mu);
-  const std::pair<size_t, size_t> id{std::hash<sycl::context>{}(q.get_context()), std::hash<sycl::device>{}(q.get_device())};
-  auto it = pools->find(id);
-  if (it == pools->end()) it = pools->emplace(id, Pool{sycl::queue(q.get_context(), q.get_device(), sycl::property::queue::in_order{}), nullptr, 0, {}}).first;
-  Pool &p = it->second;
+  const std::lock_guard<std::mutex> lock(mu_);
+  Card *p = nullptr;
+  for (Card &c : cards_)
+    if (c.q.get_device() == q.get_device() && c.q.get_context() == q.get_context()) p = &c;
+  if (!p) p = &cards_.emplace_back(Card{sycl::queue(q.get_context(), q.get_device(), sycl::property::queue::in_order{}), {}, 0, {}});
   char raw[sizeof(L2Ahead) * L2AheadSet::kN + sizeof(uint32_t)];
   std::memcpy(raw, s.a, sizeof(s.a));
   std::memcpy(raw + sizeof(s.a), &s.cyc16, sizeof(uint32_t));
   std::string key(raw, sizeof(raw));
-  if (const auto f = p.sets.find(key); f != p.sets.end()) return f->second;
-  if (!p.left) {
-    p.at = static_cast<char *>(sycl::aligned_alloc_device(64, kSlot * kChunkSlots, p.q));
-    if (!p.at) throw std::bad_alloc();
-    p.left = kChunkSlots;
+  if (const auto f = p->sets.find(key); f != p->sets.end()) return f->second;
+  if (p->used == p->chunks.size() * kChunkSlots) {
+    p->chunks.reserve(p->chunks.size() + 1);  // (so that push_back cannot throw and lose the memory)
+    char *const m = static_cast<char *>(sycl::aligned_alloc_device(64, kSlot * kChunkSlots, p->q));
+    if (!m) throw std::bad_alloc();
+    p->chunks.push_back(m);
   }
-  char *const dst = p.at;
-  p.q.memcpy(dst, raw, sizeof(raw)).wait_and_throw();
-  p.at += kSlot, --p.left;
-  return p.sets.emplace(std::move(key), reinterpret_cast<const L2AheadSet *>(dst)).first->second;
+  char *const dst = p->chunks.back() + p->used % kChunkSlots * kSlot;
+  p->q.memcpy(dst, raw, sizeof(raw)).wait_and_throw();
+  ++p->used;
+  return p->sets.emplace(std::move(key), reinterpret_cast<const L2AheadSet *>(dst)).first->second;
 }
 
 }  // namespace xenithium::kernels
