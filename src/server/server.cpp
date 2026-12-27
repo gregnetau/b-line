@@ -2255,7 +2255,8 @@ struct Server::Impl final : core::EventSink {
       ch->echo_text = p.prompt_text;
       ch->token_ids = token_ids;
       if (echo && sp.prompt_logprobs >= 0) ch->prompt_ids = prompt;
-      const core::SamplingParams& csp = sp;
+      core::SamplingParams csp = sp;
+      if (csp.has_seed) csp.seed += static_cast<uint64_t>(i);  // every draw is a function of (seed, position): one seed gives n equal choices
       slots.emplace(ch->engine_id, std::make_pair(gp, static_cast<size_t>(i)));
       const uint64_t id = ch->engine_id;
       gp->choices.push_back(std::move(ch));
