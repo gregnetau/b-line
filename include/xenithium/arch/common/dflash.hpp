@@ -263,6 +263,7 @@ class DFlash {
   }
   size_t card_bytes(int c) const;  // weights + rings + scratch on card c
   uint32_t wire_error();
+  void wire_reset();  // after a timeout: every mailbox emptied (a late message would be taken by the next sum), the error words cleared
   // The pass's two-card sums on the bf16 wire (kernels::PairWire::bf16: bf16 partials summed in fp32, half the bytes);
   // false = fp32 partials, the default. Drafts only: the verify stays exact. An arch whose decode sums take the bf16
   // wire turns it on with them (qwen35 / flint: StepOptions); qwen38's stay fp32. A change drops the recorded pass

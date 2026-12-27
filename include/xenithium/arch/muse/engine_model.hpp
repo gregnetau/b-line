@@ -119,6 +119,7 @@ class EngineModel final : public core::StepModel {
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
   std::vector<int> draft_parents(int slot) const override;
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;
+  void warm_up_done();  // from here on a timed-out card exchange is fatal (before: logged, the mailboxes reset)
 
   // Prefix cache (PR #62, extended to TP1/TP2/TP4, bf16/int8/int4 KV, multi-slot snap_fork, and DFlash-2 rings).
   // Global layers stay in place below pos; each snapshot holds the 39 sliding layers' KV rings (+ DFlash rings) in host RAM.

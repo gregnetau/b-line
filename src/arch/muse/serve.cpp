@@ -268,6 +268,7 @@ class Backend final : public serve::Backend {
       r.params.ignore_eos = true;
       engine.warm_up({{r}});
     }
+    model_->warm_up_done();
     engine.set_warmup_pending(false);
   }
 

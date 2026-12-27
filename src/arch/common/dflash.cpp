@@ -1557,6 +1557,23 @@ uint32_t DFlash::wire_error() {
   return e;
 }
 
+void DFlash::wire_reset() {
+  const int C = static_cast<int>(cards_.size());
+  for (int c = 0; c < C; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  if (C < 2) return;
+  const int H = cfg_.hidden;
+  for (int c = 0; c < C; ++c) {
+    Card &cd = cards_[static_cast<size_t>(c)];
+    sycl::queue &q = fab_.compute(static_cast<size_t>(c));
+    k::pair_wire_init(q, H, cd.wire.inbox, C).wait();
+    if (C == 4 && cd.wire.quad.hop1_inbox[static_cast<size_t>(c)]) k::pair_wire_init(q, H, cd.wire.quad.hop1_inbox[static_cast<size_t>(c)], 2).wait();
+    k::df_topk_wire_init(q, cd.tw.inbox, C == 4 ? k::kDfTopkWireWords4 : k::kDfTopkWireWords).wait();
+    if (cd.tw.hop1_inbox) k::df_topk_wire_init(q, cd.tw.hop1_inbox, k::kDfTopkWireWords).wait();
+    if (cd.fl_wire.inbox) k::pair_rows_wire_init(q, opt_.ctx_defer, H, cd.fl_wire.inbox, C).wait();
+    q.memset(cd.wire.error, 0, 64).wait();
+  }
+}
+
 std::vector<uint16_t> DFlash::read_hidden(int rows) {
   std::vector<uint16_t> v(static_cast<size_t>(rows) * cfg_.hidden);
   fab_.compute(0).memcpy(v.data(), cards_[0].hout, v.size() * 2).wait();
