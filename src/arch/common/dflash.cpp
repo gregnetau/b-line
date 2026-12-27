@@ -1332,6 +1332,7 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> 
   if (m < 1 || row0 < 0 || row0 + m > opt_.prefill_rows || pos0 < 0 || pos0 + m > cap_ || slot < 0 || slot >= opt_.slots)
     throw std::invalid_argument("dflash: prefill rows");
   settle(slot, pos0);  // the slot's deferred rows below the chunk first
+  const int skip = std::max(0, m - ring_);  // a chunk longer than the ring: only its last rows go there (one launch, a slot once)
   const int H = cfg_.hidden;
   const float eps = static_cast<float>(cfg_.eps);
   // Stage-major over the cards: every card's fc and sum are queued before any card's later work. A sum waits on the
@@ -1343,7 +1344,7 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> 
     auto &q = fab_.compute(c);
     // the record from kernel arguments: no pinned words a later chunk could rewrite before the copy runs (the 27B waits
     // after every chunk; qwen38's next chunk may be submitted before this one ran)
-    k::df_rec_set(q, cd.pf_rec, pos0, slot);
+    k::df_rec_set(q, cd.pf_rec, pos0 + skip, slot);
     k::pf_dense(q, m, cd.fc, cd.feat_pf + static_cast<size_t>(row0) * fcols_, fcols_, k::PfOut{lend[c].part, nullptr, H});
   }
   if (cards_.size() > 1 && ctx_reduce && ctx_reduce(m)) {
@@ -1372,8 +1373,8 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> 
     k::rms_norm_plain(q, m, H, b.t, nullptr, cd.hnorm, eps, b.tn);
     const k::DfRope rp{cd.cos, cd.sin, static_cast<int>(cap_)};
     for (const Layer &ly : cd.layers) {
-      k::pf_dense(q, m, ly.kv, b.tn, H, k::PfOut{b.ykv, nullptr, ly.kv.n});
-      k::df_prep(q, m, 0, cd.pf_rec, hq_, hkv_, nullptr, b.ykv, ly.qn, ly.kn, eps, rp, nullptr, nullptr, nullptr, ly.ring);
+      k::pf_dense(q, m - skip, ly.kv, b.tn + static_cast<size_t>(skip) * H, H, k::PfOut{b.ykv, nullptr, ly.kv.n});
+      k::df_prep(q, m - skip, 0, cd.pf_rec, hq_, hkv_, nullptr, b.ykv, ly.qn, ly.kn, eps, rp, nullptr, nullptr, nullptr, ly.ring);
     }
   }
 }
