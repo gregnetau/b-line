@@ -327,7 +327,9 @@ struct EngineModel::Impl {
     std::vector<StepExec> exec_l0;
     std::vector<StepExec> exec;
     uint32_t par_delta = 0;
+    uint64_t used = 0;  // step_graph_use at its last replay: a full cache gives up the least recently used one
   };
+  uint64_t step_graph_use = 0;
   // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1, graft_active, is_verify)
   using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int, bool, bool>;
   kernels::L2AheadPool ahead_pool;  // XEN_MUSE_AHEAD's lists: before the graphs that read them, so freed after
@@ -3499,7 +3501,10 @@ struct EngineModel::Impl {
           }
           for (int c = 0; c < C; ++c) ent.exec.push_back(gs1[static_cast<size_t>(c)].finalize());
           pf_parity = par0;
-          if (step_graphs.size() >= (step_rows > 16 ? 128u : 64u)) { for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait(); step_graphs.clear(); }
+          if (step_graphs.size() >= (step_rows > 16 ? 128u : 64u)) {
+            for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+            step_graphs.erase(std::min_element(step_graphs.begin(), step_graphs.end(), [](const auto &x, const auto &y) { return x.second.used < y.second.used; }));
+          }
           git = step_graphs.emplace(gkey, std::move(ent)).first;
           rec_ok = true;
           if (!graphs_logged) {
@@ -3532,6 +3537,7 @@ struct EngineModel::Impl {
         pf_parity += git->second.par_delta;
         replayed = true;
       }
+      if (git != step_graphs.end()) git->second.used = ++step_graph_use;
       if (!replayed) submit_body(false, 0, cfg.layers);
     } else {
       submit_body(false, sp.layer_begin, layer_end);
