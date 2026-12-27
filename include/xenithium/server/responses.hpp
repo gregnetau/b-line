@@ -61,6 +61,7 @@ class Stream {
   int seq_ = 0, output_index_ = 0, tool_index_ = -1;
   std::string item_id_, call_id_, name_, text_;
   bool tool_delta_ = false;
+  std::vector<std::pair<std::string, std::string>> calls_;  // (call_id, item id) of the calls sent
   void emit(const char *type, json::Value ev, std::string &sse);
   void open(State s, std::string &sse);
 };
