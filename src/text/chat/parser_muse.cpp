@@ -14,20 +14,26 @@ constexpr string_view kStart = "<|start|>", kMessage = "<|message|>", kEom = "<|
 // (the tokenizer keeps these four tokens in the decoded text: tokenizer.cpp). Recipient "self" is reasoning,
 // "user" and "commentary" (and no recipient) are content, any other recipient is a tool call whose body is
 //   <atem:function_calls><atem:invoke name="NAME"><atem:parameter name="K">V</atem:parameter>...</atem:invoke></atem:function_calls>
-// one call a message. Parameter values are taken as written and typed by the tool's schema. Messages of one kind are
+// one call a message (every <atem:invoke> is returned when the model writes several). Parameter values are taken as written and typed by the tool's schema. Messages of one kind are
 // joined with a blank line. A call to a name the request does not have, or with no tools in the request, is returned
-// as content, as written. no_calls (tool_choice "none"): every call is dropped.
+// as content, as written; so is a call the output ends inside of (max_tokens, a stop string, an error): half a value
+// must not reach the client as a call. no_calls (tool_choice "none"): every call is dropped.
 class MuseParser final : public OutputParser {
  public:
   MuseParser(bool tools, const Value *schemas, bool no_calls) : tools_(tools), no_calls_(no_calls), schemas_(schemas) {}
 
+  void configure(bool tagged, bool structured) override {
+    structured_ = structured;
+    for (std::string *m : {&start_, &message_, &eom_, &eot_})
+      if (tagged && (*m)[0] != kMarkupTag) m->insert(m->begin(), kMarkupTag);
+  }
   void feed(string_view s, std::vector<Delta> &out) override {
     pending_.append(s);
     drain(out, false);
   }
   void finish(std::vector<Delta> &out) override {
     drain(out, true);
-    if (!header_ && kind_ == call) end_call(out);
+    if (!header_ && kind_ == call) end_call(out, false);
     pending_.clear();
   }
   int tool_calls() const override { return count_; }
@@ -37,10 +43,10 @@ class MuseParser final : public OutputParser {
   enum Kind : uint8_t { reasoning, content, call };
 
   // the bytes at the end of s that may be the start of a marker: kept until more text arrives
-  static size_t held(string_view s) {
-    for (size_t n = std::min(s.size(), kMessage.size() - 1); n > 0; --n) {
+  size_t held(string_view s) const {
+    for (size_t n = std::min(s.size(), message_.size() - 1); n > 0; --n) {
       const string_view tail = s.substr(s.size() - n);
-      for (string_view m : {kStart, kMessage, kEom, kEot})
+      for (string_view m : {string_view(start_), string_view(message_), string_view(eom_), string_view(eot_)})
         if (m.substr(0, n) == tail) return n;
     }
     return 0;
@@ -50,17 +56,17 @@ class MuseParser final : public OutputParser {
     for (;;) {
       const string_view s = pending_;
       if (header_) {
-        const size_t m = s.find(kMessage);
+        const size_t m = s.find(message_);
         if (m == string_view::npos) {
           if (final) pending_.clear();  // a header with no body
           return;
         }
         open(s.substr(0, m));
-        pending_.erase(0, m + kMessage.size());
+        pending_.erase(0, m + message_.size());
         continue;
       }
       size_t end = string_view::npos, skip = 0;
-      for (string_view m : {kEom, kEot, kStart}) {
+      for (string_view m : {string_view(eom_), string_view(eot_), string_view(start_)}) {
         const size_t p = s.find(m);
         if (p < end) end = p, skip = m.size();
       }
@@ -71,9 +77,9 @@ class MuseParser final : public OutputParser {
         pending_.erase(0, take);
         return;
       }
-      const bool start = s.substr(end, skip) == kStart;
+      const bool start = s.substr(end, skip) == start_;
       pending_.erase(0, end + skip);
-      if (kind_ == call) end_call(out);
+      if (kind_ == call) end_call(out, true);
       // <|eom|> and <|eot|> leave the parser between messages: text there is dropped until the next header
       header_ = true;
       between_ = !start;
@@ -83,13 +89,14 @@ class MuseParser final : public OutputParser {
   void open(string_view header) {
     header_ = false;
     if (between_) {  // the header starts at <|start|>: drop what came before it
-      const size_t p = header.rfind(kStart);
-      header = p == string_view::npos ? string_view() : header.substr(p + kStart.size());
+      const size_t p = header.rfind(start_);
+      header = p == string_view::npos ? string_view() : header.substr(p + start_.size());
     }
     between_ = false;
     const size_t to = header.find("to=");
     recipient_ = to == string_view::npos ? std::string("user") : std::string(py_strip(header.substr(to + 3)));
-    kind_ = recipient_ == "self" ? reasoning : recipient_ == "user" || recipient_ == "commentary" || recipient_.empty() ? content : call;
+    // (a commentary message beside a constrained answer would make the content no document: it is reported as reasoning)
+    kind_ = recipient_ == "self" || (structured_ && recipient_ == "commentary") ? reasoning : recipient_ == "user" || recipient_ == "commentary" || recipient_.empty() ? content : call;
     first_ = true;
     body_.clear();
   }
@@ -121,37 +128,95 @@ class MuseParser final : public OutputParser {
     return b == string_view::npos ? string_view() : tag.substr(a + 6, b - a - 6);
   }
 
-  void end_call(std::vector<Delta> &out) {
+  struct Invoke {
+    std::string name;
+    Value args = Value::object();
+    size_t from = 0, to = 0;  // its text in the body
+    bool tag = false;         // opened by <atem:invoke ...>
+    bool closed = false;      // </atem:invoke> was written
+    bool cut = false;         // ends inside a tag or a parameter's value
+  };
+
+  // The calls of one message's body, in order. Values are skipped whole, so markup inside a value is not read as a tag.
+  std::vector<Invoke> invokes(string_view raw) const {
+    constexpr string_view inv = "<atem:invoke", iend = "</atem:invoke>", par = "<atem:parameter", pend = "</atem:parameter>";
+    std::vector<Invoke> v(1);
+    v[0].name = recipient_;
+    v[0].to = raw.size();
+    for (size_t pos = 0; (pos = raw.find('<', pos)) != string_view::npos;) {
+      const string_view t = raw.substr(pos);
+      const bool open = t.substr(0, inv.size()) == inv, param = t.substr(0, par.size()) == par;
+      if (t.substr(0, iend.size()) == iend) {
+        v.back().closed = true;
+        v.back().to = pos + iend.size();
+        pos += iend.size();
+      } else if (open || param) {
+        if (open && v.back().tag) {  // the next call
+          if (!v.back().closed) v.back().to = pos;
+          v.emplace_back();
+          v.back().name = recipient_;
+          v.back().from = pos;
+          v.back().to = raw.size();
+        }
+        Invoke &c = v.back();
+        c.tag |= open;
+        const size_t e = raw.find('>', pos);
+        if (e == string_view::npos) {
+          c.cut = true;
+          break;
+        }
+        const string_view key = attr_name(raw.substr(pos, e - pos));
+        pos = e + 1;
+        if (open) {
+          if (!key.empty()) c.name = std::string(key);
+          continue;
+        }
+        const size_t v1 = raw.find(pend, pos);
+        if (v1 == string_view::npos) {
+          c.cut = true;
+          break;
+        }
+        if (!key.empty()) c.args.set(std::string(key), Value::string(std::string(raw.substr(pos, v1 - pos))));
+        pos = v1 + pend.size();
+      } else {
+        ++pos;
+      }
+    }
+    return v;
+  }
+
+  // ended: a marker closed the message; false = the output stopped inside it (the end of the reply too: <|eot|> is not
+  // in the decoded text), where only </atem:invoke> tells a finished call from a cut one.
+  void end_call(std::vector<Delta> &out, bool ended) {
     kind_ = content;
     markup_ = true;
     if (no_calls_) return;
     const string_view raw = body_;
-    constexpr string_view inv = "<atem:invoke", par = "<atem:parameter", pend = "</atem:parameter>";
-    std::string name = recipient_;
-    if (const size_t i = raw.find(inv); i != string_view::npos)
-      if (const size_t e = raw.find('>', i); e != string_view::npos)
-        if (const string_view n = attr_name(raw.substr(i, e - i)); !n.empty()) name = std::string(n);
-    Value args = Value::object();
-    for (size_t pos = 0; (pos = raw.find(par, pos)) != string_view::npos;) {
-      const size_t e = raw.find('>', pos);
-      if (e == string_view::npos) break;
-      const string_view key = attr_name(raw.substr(pos, e - pos));
-      const size_t v1 = raw.find(pend, e + 1);
-      const string_view value = raw.substr(e + 1, v1 == string_view::npos ? string_view::npos : v1 - e - 1);
-      if (!key.empty()) args.set(std::string(key), Value::string(std::string(value)));
-      if (v1 == string_view::npos) break;
-      pos = v1 + pend.size();
-    }
-    if (tools_ && !known(name)) name = declared_name(name);
-    if (!tools_ || !known(name)) {  // not a call this request can make: the reader sees what was written
+    auto written = [&](string_view t) {
       first_ = true;
-      emit(Delta::content, raw, out);
-      return;
+      emit(Delta::content, t, out);
+    };
+    if (!tools_) return written(raw);
+    std::vector<Invoke> v = invokes(raw);
+    auto usable = [&](Invoke &c) {
+      if (!known(c.name)) c.name = declared_name(c.name);
+      return known(c.name) && !c.cut && (c.closed || ended);
+    };
+    size_t good = 0;
+    std::vector<bool> ok(v.size());
+    for (size_t i = 0; i < v.size(); ++i) good += ok[i] = usable(v[i]);
+    if (good == 0) return written(raw);  // not a call this request can make: the reader sees what was written
+    for (size_t i = 0; i < v.size(); ++i) {
+      Invoke &c = v[i];
+      if (!ok[i]) {
+        written(raw.substr(c.from, c.to - c.from));
+        continue;
+      }
+      fix_arg_types(c.args, schemas_, c.name);
+      out.push_back({Delta::tool_start, c.name, count_});
+      out.push_back({Delta::tool_args, json::dump(c.args, json::Style::python), count_});
+      ++count_;
     }
-    fix_arg_types(args, schemas_, name);
-    out.push_back({Delta::tool_start, name, count_});
-    out.push_back({Delta::tool_args, json::dump(args, json::Style::python), count_});
-    ++count_;
   }
 
   bool known(const std::string &name) const {
@@ -179,6 +244,8 @@ class MuseParser final : public OutputParser {
 
   const bool tools_, no_calls_;
   const Value *schemas_;
+  std::string start_{kStart}, message_{kMessage}, eom_{kEom}, eot_{kEot};
+  bool structured_ = false;
   bool header_ = true, between_ = false, first_ = true, any_reasoning_ = false, any_content_ = false, markup_ = false;
   Kind kind_ = content;
   std::string pending_, recipient_, body_;
@@ -206,8 +273,8 @@ class MuseGate final : public core::TokenConstraint {
     } else if (token == ids_.message && state_ == header) {
       const size_t to = header_.find("to=");
       const string_view r = to == std::string::npos ? string_view("user") : py_strip(string_view(header_).substr(to + 3));
-      // as MuseParser::open: these recipients are content; only the first content message is the document
-      const bool content = r == "user" || r == "commentary" || r.empty();
+      // as MuseParser::open: only the first message to the user is the document
+      const bool content = r == "user" || r.empty();  // (a commentary message is free text: reasoning, MuseParser::configure)
       state_ = content && !used_ ? body : free;
       used_ = used_ || content;
     } else if (state_ == header) {
@@ -260,6 +327,36 @@ class MuseChat final : public ChatFormat {
   }
   std::unique_ptr<OutputParser> parser_no_tool_calls(bool) const override { return std::make_unique<MuseParser>(false, nullptr, true); }
   bool exclude_tools_on_none() const override { return true; }
+  bool forced_native_calls() const override { return true; }
+  bool names_tool_results() const override { return true; }
+  bool tagged_markup() const override { return true; }
+  bool prompts_response_format() const override { return true; }
+  // The template takes low / medium / high / xhigh and the model always reasons: the API's other words go to the nearest one, and
+  // thinking switched off is the least of it.
+  const Value *effort_alias(const Value *e, Value &store) const override {
+    if (!e || e->is_null()) return e;
+    const char *to = nullptr;
+    if (e->is_bool()) to = e->b ? nullptr : "low";
+    else if (e->is_string()) {
+      const std::string k = ascii_lower(std::string(py_strip(e->str)));
+      for (const char *w : {"none", "off", "false", "disabled", "minimal", "low"})
+        if (k == w) to = "low";
+      for (const char *w : {"medium", "high", "xhigh"})
+        if (k == w) to = w;
+      for (const char *w : {"max", "ultra"})
+        if (k == w) to = "xhigh";
+    }
+    if (!to) return e->is_bool() ? nullptr : e;  // the template names the words it takes
+    store = Value::string(to);
+    return &store;
+  }
+  const Value *effort_for(const ChatOptions &opt, Value &store) const override {
+    if (opt.enable_thinking == Flag::no) {
+      store = Value::string("low");
+      return &store;
+    }
+    return effort_alias(opt.reasoning_effort, store);
+  }
   void finish_content(std::string &content, bool tool_markup) const override {
     if (tool_markup) content.erase(0, skip_space(content, 0));
   }

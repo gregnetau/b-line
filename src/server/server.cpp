@@ -1755,6 +1755,7 @@ struct Server::Impl final : core::EventSink {
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;
+      opt.response_format = r.get_object("response_format");
       opt.effort_raise = cfg.effort_raise;  // (Qwen4 formats read it)
       if (!read_bool(r, "add_generation_prompt", opt.add_generation_prompt, err)) return send_error(err);
 
@@ -2249,9 +2250,14 @@ struct Server::Impl final : core::EventSink {
       ch->stop = text::StopMatcher(p.stops);
       ch->rep = RepetitionDetector(p.rep);
       if (chat)
-        ch->parser = forced ? chat_fmt->parser(thinking, nullptr)
+        ch->parser = forced && !chat_fmt->forced_native_calls() ? chat_fmt->parser(thinking, nullptr)
                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
                                      : chat_fmt->parser(thinking, tools_on ? &gp->tools : nullptr);
+      if (ch->parser) {
+        const bool tagged = chat_fmt->tagged_markup() && !tok.byte_fallback();
+        ch->detok.tag_markup(tagged);
+        ch->parser->configure(tagged, sp.constraint != nullptr);
+      }
       ch->echo_text = p.prompt_text;
       ch->token_ids = token_ids;
       if (echo && sp.prompt_logprobs >= 0) ch->prompt_ids = prompt;
@@ -2330,7 +2336,10 @@ struct Server::Impl final : core::EventSink {
     std::string_view body(ch.content);
     while (!body.empty() && std::isspace(static_cast<unsigned char>(body.front()))) body.remove_prefix(1);
     while (!body.empty() && std::isspace(static_cast<unsigned char>(body.back()))) body.remove_suffix(1);
+    const bool native = chat_fmt && chat_fmt->forced_native_calls();
+    Value one;
     if (g.forced == 1) {
+      if (native && !(json::parse(body, one) && one.is_object())) body = {};  // a cut-off call or plain text: not arguments
       if (!body.empty()) ch.calls.push_back({"chatcmpl-tool-" + random_hex(32), g.forced_name, ch.content});
     } else {
       Value arr;
@@ -2342,6 +2351,9 @@ struct Server::Impl final : core::EventSink {
         }
     }
     if (!g.parallel_calls && ch.calls.size() > 1) ch.calls.resize(1);
+    if (native && ch.calls.empty())
+      std::fprintf(stderr, "server: %s: tool_choice asked for a call and the reply has no complete one (finish %s, %zu bytes of other text dropped)\n",
+                   g.rid.c_str(), ch.finish, ch.content.size());
     ch.content.clear();
   }
 
@@ -2822,6 +2834,7 @@ struct Server::Impl final : core::EventSink {
     if (g.forced) {  // the content is the call(s): collected, never sent as content
       for (const auto& d : deltas)
         if (d.kind == text::Delta::content) ch.content += d.text;
+        else if (d.kind != text::Delta::reasoning) accumulate(ch, {d});  // a call in the format's own markup (forced_native_calls)
       deltas.erase(std::remove_if(deltas.begin(), deltas.end(), [](const text::Delta& d) { return d.kind == text::Delta::content; }), deltas.end());
     }
 
@@ -2842,13 +2855,17 @@ struct Server::Impl final : core::EventSink {
             break;
         }
       }
-      if (ch.parser && ch.parser->tool_calls() > 0 && std::strcmp(ch.finish, "stop") == 0) ch.finish = g.dsml_forced == 1 ? "stop" : "tool_calls";
+      if (ch.parser && ch.parser->tool_calls() > 0 && std::strcmp(ch.finish, "stop") == 0) ch.finish = g.dsml_forced == 1 || g.forced == 1 ? "stop" : "tool_calls";
       if (g.tool_parse_log && ch.parser) {
         log_tool_parse_miss(g, idx, ch);
         ch.raw.clear();
         ch.raw.shrink_to_fit();
       }
-      if (g.forced) {
+      const bool native = g.forced && !ch.calls.empty();  // already in deltas / sent
+      if (native) {
+        ch.content.clear();
+        if (!g.parallel_calls && ch.calls.size() > 1) ch.calls.resize(1);
+      } else if (g.forced) {
         forced_calls(g, ch);
         // the finish reason: "tool_calls" for required, "stop" for a named function
         if (g.forced == 2 && !ch.calls.empty() && std::strcmp(ch.finish, "stop") == 0) ch.finish = "tool_calls";

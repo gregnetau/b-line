@@ -105,10 +105,14 @@ class Tokenizer {
 
 // Incremental detokenization for streaming: bytes are released only as complete UTF-8;
 // an invalid byte becomes U+FFFD as soon as it is known to be invalid.
+// In front of a markup token's text when a Detokenizer tags markup: a control byte no chat text holds in practice.
+inline constexpr char kMarkupTag = '\x01';
+
 class Detokenizer {
  public:
   Detokenizer(const Tokenizer &tok, bool skip_special) : tok_(&tok), skip_special_(skip_special) {}
   void push(int32_t id);
+  void tag_markup(bool on) { tag_ = on; }  // (not with byte_fallback vocabularies)
   // Appends the text that is final now (keeps an incomplete trailing sequence back).
   void take(std::string &out);
   // Appends everything left (an incomplete tail becomes U+FFFD).
@@ -116,7 +120,7 @@ class Detokenizer {
 
  private:
   const Tokenizer *tok_;
-  bool skip_special_;
+  bool skip_special_, tag_ = false;
   std::string pending_;
   // SentencePiece-style decoding (byte_fallback): the open run of byte tokens, and whether text was released yet
   std::string run_;

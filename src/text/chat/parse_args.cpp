@@ -134,34 +134,60 @@ bool json_finite(const Value &v) {
   return true;
 }
 
-// The types a schema node names: `type, the types of `enum` values, anyOf/oneOf/allOf; a schema
-// node that names nothing counts as "string".
-std::vector<std::string> schema_types(const Value *schema) {
-  std::vector<std::string> types;
+// A local reference ("#/$defs/X") followed from the function's parameters schema; nullptr when it leads nowhere.
+const Value *schema_ref(const Value *root, std::string_view ref) {
+  if (!root || ref.substr(0, 2) != "#/") return nullptr;
+  const Value *v = root;
+  for (ref.remove_prefix(2); v; ) {
+    const size_t cut = ref.find('/');
+    std::string key(ref.substr(0, cut));
+    for (const auto &[esc, ch] : {std::pair<std::string_view, char>{"~1", '/'}, {"~0", '~'}})
+      for (size_t p = 0; (p = key.find(esc, p)) != npos; ++p) key.replace(p, 2, 1, ch);
+    v = v->is_object() ? v->get(key) : nullptr;
+    if (cut == npos) break;
+    ref.remove_prefix(cut + 1);
+  }
+  return v;
+}
+
+// The types a schema node names: `type`, the types of `enum` values, anyOf/oneOf/allOf, a local $ref's (root = the
+// schema it is resolved in); with none of those, properties mean an object and items an array. A node that names
+// nothing counts as "string".
+static void add_schema_types(const Value *schema, const Value *root, int depth, std::vector<std::string> &types) {
   auto add = [&](std::string_view t) {
     for (const auto &x : types)
       if (x == t) return;
     types.emplace_back(t);
   };
-  if (!schema || !schema->is_object()) return {"string"};
+  if (!schema || !schema->is_object() || depth > 16) return add("string");
+  const size_t before = types.size();
+  bool named = false;
   if (const Value *t = schema->get("type")) {
-    if (t->is_string()) add(t->str);
+    if (t->is_string()) add(t->str), named = true;
     for (const auto &e : t->arr)
-      if (e.is_string()) add(e.str);
+      if (e.is_string()) add(e.str), named = true;
   }
   if (const Value *en = schema->get_array("enum"))
-    for (const auto &e : en->arr)
+    for (const auto &e : en->arr) {
+      named = true;
       add(e.is_null()     ? "null"
           : e.is_bool()   ? "boolean"
           : e.is_number() ? (e.is_int() ? "integer" : "number")
           : e.is_string() ? "string"
           : e.is_array()  ? "array"
                           : "object");
+    }
   for (const char *k : {"anyOf", "oneOf", "allOf"})
     if (const Value *ch = schema->get_array(k))
-      for (const auto &c : ch->arr)
-        for (const auto &t : schema_types(&c)) add(t);
-  if (types.empty()) types.emplace_back("string");
+      for (const auto &c : ch->arr) add_schema_types(&c, root, depth + 1, types), named = true;
+  if (const std::string *ref = schema->get_string("$ref")) add_schema_types(schema_ref(root, *ref), root, depth + 1, types), named = true;
+  if (named || types.size() != before) return;
+  add(schema->get_object("properties") ? "object" : schema->get("items") ? "array" : "string");
+}
+
+std::vector<std::string> schema_types(const Value *schema, const Value *root) {
+  std::vector<std::string> types;
+  add_schema_types(schema, root, 0, types);
   return types;
 }
 
@@ -219,28 +245,32 @@ bool coerce(const std::string &value, const std::vector<std::string> &types, Val
   return false;
 }
 
-// The `properties` of the first request tool named `name`; nullptr when absent or empty.
-const Value *tool_properties(const Value *tools, std::string_view name) {
+// The parameters schema of the first request tool named `name`; nullptr when absent.
+static const Value *tool_parameters(const Value *tools, std::string_view name) {
   if (!tools || !tools->is_array()) return nullptr;
   for (const auto &t : tools->arr) {
     const Value *fn = t.get_object("function");
     const std::string *n = fn ? fn->get_string("name") : nullptr;
-    if (!n || *n != name) continue;
-    const Value *p = fn->get_object("parameters");
-    const Value *props = p ? p->get_object("properties") : nullptr;
-    return props && !props->obj.empty() ? props : nullptr;
+    if (n && *n == name) return fn->get_object("parameters");
   }
   return nullptr;
 }
 
+// Its `properties`; nullptr when absent or empty.
+const Value *tool_properties(const Value *tools, std::string_view name) {
+  const Value *p = tool_parameters(tools, name);
+  const Value *props = p ? p->get_object("properties") : nullptr;
+  return props && !props->obj.empty() ? props : nullptr;
+}
+
 void fix_arg_types(Value &args, const Value *tools, std::string_view name) {
-  const Value *props = tool_properties(tools, name);
+  const Value *props = tool_properties(tools, name), *root = tool_parameters(tools, name);
   if (!props) return;
   for (auto &kv : args.obj) {
     const Value *prop = props->get(kv.first);
     if (!prop || !prop->is_object() || !kv.second.is_string()) continue;
     Value typed;
-    if (coerce(kv.second.str, schema_types(prop), typed)) kv.second = std::move(typed);
+    if (coerce(kv.second.str, schema_types(prop, root), typed)) kv.second = std::move(typed);
   }
 }
 

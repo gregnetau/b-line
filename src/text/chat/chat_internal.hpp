@@ -210,7 +210,7 @@ Value number_lexeme(std::string digits, double d);
 bool py_int(std::string_view s, Value &out);
 bool py_float(std::string_view s, double &out);
 bool json_finite(const Value &v);
-std::vector<std::string> schema_types(const Value *schema);
+std::vector<std::string> schema_types(const Value *schema, const Value *root = nullptr);
 std::string norm_type(std::string_view t);
 bool coerce(const std::string &value, const std::vector<std::string> &types, Value &out);
 void fix_arg_types(Value &args, const Value *tools, std::string_view name);

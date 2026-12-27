@@ -1301,6 +1301,7 @@ bool Tokenizer::strips_leading_space() const { return impl_->sp && impl_->sp_str
 // one leading ' ' (Strip). pending_ holds only resolved text there.
 void Detokenizer::push(int32_t id) {
   if (!tok_->byte_fallback()) {
+    if (tag_ && tok_->is_markup(id)) pending_.push_back(kMarkupTag);
     tok_->decode_piece(id, pending_, skip_special_);
     return;
   }

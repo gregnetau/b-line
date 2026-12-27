@@ -7,6 +7,7 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/text/chat_formats.hpp"
 
+#include <unordered_map>
 #include <atomic>
 #include <cstdio>
 #include <array>
@@ -405,6 +406,10 @@ class JinjaChat final : public text::ChatFormat {
     // chat_template_kwargs values) is marked; without one (or without spans) mk passes everything through unchanged
     const Marker mk(opt.spans ? opt.guard : nullptr);
     const bool parts = tpl_->iterates_content();
+    std::unordered_map<std::string_view, std::string_view> called;  // tool_call_id -> its function (the last one, as the template's search)
+    if (base_->names_tool_results())
+      for (const auto &m : msgs)
+        for (const auto &c : m.calls) called[c.id] = c.name;
     Value conv = Value::array();
     for (const auto &m : msgs) {
       Value o = Value::object();
@@ -441,6 +446,8 @@ class JinjaChat final : public text::ChatFormat {
         o.set("tool_calls", std::move(calls));
       }
       if (m.tool_call_id) o.set("tool_call_id", mk.value(*m.tool_call_id));
+      if (m.tool_call_id && m.tool_call_id->is_string() && m.role == "tool")
+        if (const auto it = called.find(m.tool_call_id->str); it != called.end() && !it->second.empty()) o.set("name", Value::string(mk.mark(std::string(it->second))));
       conv.push(std::move(o));
     }
     Value ctx = globals_;
@@ -455,6 +462,7 @@ class JinjaChat final : public text::ChatFormat {
     } else {
       ctx.set("tools", Value());
     }
+    if (opt.response_format && base_->prompts_response_format()) ctx.set("response_format", mk.value(*opt.response_format));
     ctx.set("add_generation_prompt", Value::boolean(opt.add_generation_prompt));
     auto flag = [&](const char *k, text::Flag f) {
       if (f == text::Flag::yes || f == text::Flag::no) ctx.set(k, Value::boolean(f == text::Flag::yes));
@@ -567,6 +575,10 @@ class JinjaChat final : public text::ChatFormat {
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }
   void finish_content(std::string &content, bool tool_markup) const override { base_->finish_content(content, tool_markup); }
   bool exclude_tools_on_none() const override { return base_->exclude_tools_on_none(); }
+  bool forced_native_calls() const override { return base_->forced_native_calls(); }
+  bool names_tool_results() const override { return base_->names_tool_results(); }
+  bool tagged_markup() const override { return base_->tagged_markup(); }
+  bool prompts_response_format() const override { return base_->prompts_response_format(); }
   bool native_spans() const override { return base_->native_spans(); }
   const Value *effort_alias(const Value *e, Value &store) const override { return base_->effort_alias(e, store); }
   const Value *effort_for(const text::ChatOptions &opt, Value &store) const override { return base_->effort_for(opt, store); }

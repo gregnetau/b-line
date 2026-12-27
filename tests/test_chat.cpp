@@ -769,9 +769,9 @@ int main(int argc, char **argv) {
       const bool ok = mf->render(msgs, nullptr, opt, out, err);
       check(ok && out.find("<|start|>user<|message|>Check frame<|patch|><|eot|>") != std::string::npos,
             "muse: user image renders <|patch|>");
-      check(ok && out.find("<tool_output name=\"call_1\">\nbefore<|patch|>after\n</tool_output><|eot|>") != std::string::npos,
+      check(ok && out.find("<tool_output name=\"capture\">\nbefore<|patch|>after\n</tool_output><|eot|>") != std::string::npos,
             "muse: tool text+image renders <|patch|> between text parts");
-      check(ok && out.find("<tool_output name=\"call_1\">\n<|patch|><|patch|>\n</tool_output><|eot|>") != std::string::npos,
+      check(ok && out.find("<tool_output name=\"capture\">\n<|patch|><|patch|>\n</tool_output><|eot|>") != std::string::npos,
             "muse: media-only tool result renders adjacent <|patch|> tokens in input order");
       text::ChatOptions opt_off;
       opt_off.images = false;

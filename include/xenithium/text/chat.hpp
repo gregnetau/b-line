@@ -29,6 +29,7 @@ struct ChatOptions {
   // The request's chat_template_kwargs object as sent (nullptr = none): a Jinja-rendered format passes every member to
   // the template, then the fields above over it.
   const json::Value *kwargs = nullptr;
+  const json::Value *response_format = nullptr;  // the request's object (ChatFormat::prompts_response_format)
   // The server has image input: image_url content parts render as the template's image placeholder (one per
   // image, in message order); false = they are refused (400).
   bool images = false;
@@ -64,6 +65,10 @@ class OutputParser {
   // Tool-call markup was seen (a call, possibly dropped: no tools, a malformed call); a
   // non-streaming result strips the content then (finish_content).
   virtual bool tool_markup() const { return tool_calls() > 0; }
+  // Before the first feed. tagged: the markup tokens' text comes behind text::kMarkupTag (Detokenizer::tag_markup), so the same
+  // characters written as ordinary text are text. structured: the answer is constrained (response_format, a forced call), so
+  // only its own message may be content.
+  virtual void configure(bool tagged, bool structured) { (void)tagged, (void)structured; }
 };
 
 class ChatFormat {
@@ -98,6 +103,17 @@ class ChatFormat {
   // (text::compile_dsml_call_constraint: DeepSeek-V4.1's DSML block, which its parser reads) instead of the JSON form
   // ([{name, parameters}] / the arguments object, turned into calls by the server).
   virtual bool dsml_calls() const { return false; }
+  // tool_choice "required" / a named function: the model may still answer with the format's own call markup, which the
+  // JSON grammar does not reach (Muse-Glimmer's addressed messages: only a content body is constrained). true = the parser
+  // gets the tools and its calls are the answer; the guided JSON is read only when it found none.
+  virtual bool forced_native_calls() const { return false; }
+  // The template looks up a tool result's function by its tool_call_id, over the whole conversation for every result:
+  // true = the Jinja renderer sets the message's `name` to what that search finds (the text is the same).
+  virtual bool names_tool_results() const { return false; }
+  // The parser tells a markup token from the same characters written as text (OutputParser::configure tagged).
+  virtual bool tagged_markup() const { return false; }
+  // The template prints the request's response_format (ChatOptions::response_format) into the prompt.
+  virtual bool prompts_response_format() const { return false; }
   // The format reports its own reference tokenization's spans (Qwen4: encoding_qwen4.py's segments) whatever the markup guard
   // says: the server then tokenizes with Tokenizer::encode_spans and never with the Qwen3.8 guard path.
   virtual bool native_spans() const { return false; }
