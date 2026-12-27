@@ -651,6 +651,7 @@ struct TpGpuSampler {
     for (int c = 0; c < C; ++c)
       qs[static_cast<size_t>(c)]->wait_and_throw();
 
+    std::array<float, kMaxRows> z_topk{};  // the mass of the row's top_k tokens, from its histogram
     auto sample_row_from_host = [&](int r, bool use_inline, int cur_stride, float z_row) -> bool {
       const auto &rp = bp.p[r];
       auto &cands = cands_scratch;
@@ -690,7 +691,9 @@ struct TpGpuSampler {
       }
       if (kept <= 0 || !(z_kept > 0.0f)) return false;
       if (rp.top_p < 1.0f) {
-        const float z_ref = (rp.top_k > 0) ? z_kept : std::max(z_kept, z_row);
+        // The gather stops where top_p is reached, so with top_k it may hold fewer than top_k tokens: top_p of what it holds would cut
+        // twice. The whole set's mass is the histogram's then.
+        const float z_ref = rp.top_k == 0 ? std::max(z_kept, z_row) : kept >= rp.top_k ? z_kept : std::max(z_kept, z_topk[static_cast<size_t>(r)]);
         const float need = rp.top_p * z_ref;
         float before = 0.0f, bcomp = 0.0f;
         int kp = 0;
@@ -777,6 +780,20 @@ struct TpGpuSampler {
       }
       z_full[static_cast<size_t>(r)] = z;
       if (!(z > 0.0f)) return false;
+      z_topk[static_cast<size_t>(r)] = z;
+      if (rp.top_k > 0) {
+        float m = 0.0f;
+        uint32_t n = 0u;
+        for (int b = 0; b < kFastBins - 1; ++b) {  // (the last bin is everything below: at most e^-12.75 of the maximum each)
+          const uint32_t nb = mcnt[static_cast<size_t>(b)];
+          if (n + nb >= static_cast<uint32_t>(rp.top_k)) {
+            z_topk[static_cast<size_t>(r)] = m + mmass[static_cast<size_t>(b)] * static_cast<float>(static_cast<uint32_t>(rp.top_k) - n) / static_cast<float>(nb);
+            break;
+          }
+          n += nb;
+          m += mmass[static_cast<size_t>(b)];
+        }
+      }
       const float target = rp.top_p < 1.0f ? (rp.top_p * z) : z;
       uint32_t cum_cnt = 0u;
       float cum_mass = 0.0f, mcomp = 0.0f;
