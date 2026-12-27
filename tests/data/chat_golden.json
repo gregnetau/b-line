@@ -7074,13 +7074,8 @@
    ],
    "expected": {
     "reasoning": "r",
-    "content": null,
-    "tool_calls": [
-     {
-      "name": "search",
-      "arguments": "{}"
-     }
-    ]
+    "content": "<tool_call>\n<function=search>\n<parameter=q>\npart",
+    "tool_calls": []
    },
    "reference_tools_called": true,
    "reference_stream": {
@@ -7114,7 +7109,8 @@
       }
      ]
     }
-   }
+   },
+   "deviation": "the reference returns a call with half a name or without the open argument; here the text is content"
   },
   {
    "name": "truncated_mid_name",
@@ -7336,13 +7332,8 @@
    ],
    "expected": {
     "reasoning": "r",
-    "content": null,
-    "tool_calls": [
-     {
-      "name": "sea",
-      "arguments": "{}"
-     }
-    ]
+    "content": "<tool_call>\n<function=sea",
+    "tool_calls": []
    },
    "reference_tools_called": true,
    "reference_stream": {
@@ -7376,7 +7367,8 @@
       }
      ]
     }
-   }
+   },
+   "deviation": "the reference returns a call with half a name or without the open argument; here the text is content"
   },
   {
    "name": "truncated_after_tool_start",

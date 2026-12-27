@@ -319,7 +319,19 @@ void recovery_cases(const text::ChatFormat &fmt) {
   const std::string inline_call = "Checking.\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>";
   const Parsed ls = want_of("Checking.\n", "", {{"terminal", "{\"command\": \"ls\"}"}});
   recovery_case(fmt, "call_in_thinking", true, t, inline_call, ls);
-  recovery_case(fmt, "call_in_thinking_cut", true, t, "Checking.\n<function=terminal>\n<parameter=command>\nls", want_of("Checking.\n", "", {{"terminal", "{}"}}));
+  recovery_case(fmt, "call_in_thinking_cut", true, t, "Checking.\n<function=terminal>\n<parameter=command>\nls",
+                want_of("Checking.\n", "<tool_call>\n<function=terminal>\n<parameter=command>\nls", {}));
+  // The output ends inside a call (max_tokens, a stop string): text, not a call with the open argument missing.
+  recovery_case(fmt, "cut_in_name", false, t, "a<tool_call>\n<function=term", want_of("", "a<tool_call>\n<function=term", {}));
+  recovery_case(fmt, "cut_in_second_call", false, t,
+                "<tool_call>\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=execute_code>\n<parameter=code>\nx",
+                want_of("", "<tool_call>\n<function=execute_code>\n<parameter=code>\nx", {{"terminal", "{\"command\": \"ls\"}"}}));
+  json::Value rq;
+  check(json::parse(R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}])", rq), "required tools parse");
+  recovery_case(fmt, "cut_before_required", false, &rq, "<tool_call>\n<function=write>\n<parameter=path>\n/a\n</parameter>\n",
+                want_of("", "<tool_call>\n<function=write>\n<parameter=path>\n/a\n</parameter>\n", {}));
+  recovery_case(fmt, "closing_tags_missing", false, &rq, "<tool_call>\n<function=write>\n<parameter=path>\n/a\n</parameter>\n<parameter=content>\nx\n</parameter>\n",
+                want_of("", "", {{"write", "{\"path\": \"/a\", \"content\": \"x\"}"}}));
   // ... another name stays reasoning (the reference does too), and so does a name cut off before its `>`.
   recovery_case(fmt, "call_in_thinking_unknown_name", true, t, "a <function=x> b</think>c", want_of("a <function=x> b", "c", {}));
   recovery_case(fmt, "call_in_thinking_cut_name", true, t, "a <function=termin", want_of("a <function=termin", "", {}));

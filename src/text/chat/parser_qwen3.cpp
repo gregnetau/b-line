@@ -35,7 +35,15 @@ class Qwen3Parser final : public text::OutputParser {
     if (probing_) end_probe();
     lex2_.finish([&](Lit k, std::string_view t) { pass2(k, t); });
     flush_hold();
-    if (s2_ != kContent) end_call();  // a call cut off by the end of generation still counts
+    std::string cut;
+    if (s2_ != kContent) {  // a call whose closing tags are missing still counts, one the output ends inside of does not
+      if (cut_off()) {
+        cut = "<tool_call>\n<function=" + name_ + (s2_ == kArgs ? ">" + args_ : std::string());
+        open_ = false;
+      } else {
+        end_call();
+      }
+    }
     if (!tool_seen_) {
       emit_content(held_);
     } else if (!called_) {
@@ -46,6 +54,7 @@ class Qwen3Parser final : public text::OutputParser {
     }  // else content.strip: what is still held is trailing whitespace
     held_.clear();
     after_.clear();
+    emit_content(cut);  // as text: the client sees what was written, and no call with an argument missing
   }
 
   int tool_calls() const override { return calls_; }
@@ -167,6 +176,31 @@ class Qwen3Parser final : public text::OutputParser {
         else if (k == kFuncPrefix) begin_call(kName);
         return;
     }
+  }
+
+  // The output ended inside the open call: in its name, in a value, or before an argument the tool requires.
+  bool cut_off() const {
+    if (!open_ || raw_ || !tools_) return false;
+    if (s2_ == kName) return true;
+    if (s2_ != kArgs) return false;
+    if (in_param_) return true;
+    const size_t end = args_.rfind('>');
+    if (!all_space(end == npos ? std::string_view(args_) : std::string_view(args_).substr(end + 1))) return true;  // in a tag
+    if (!schemas_ || !schemas_->is_array()) return false;
+    const std::string name(py_strip(name_));
+    const Value got = convert_args(args_);
+    for (const auto &t : schemas_->arr) {
+      const Value *fn = t.get_object("function");
+      const std::string *n = fn ? fn->get_string("name") : nullptr;
+      if (!n || *n != name) continue;
+      const Value *p = fn->get_object("parameters");
+      const Value *req = p ? p->get_array("required") : nullptr;
+      if (req)
+        for (const auto &k : req->arr)
+          if (k.is_string() && !got.get(k.str)) return true;
+      return false;
+    }
+    return false;
   }
 
   void begin_call(S2 next) {

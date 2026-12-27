@@ -5379,7 +5379,7 @@ void test_chat_special_markup() {
         const std::string pn = last_prompt(rec);
         expect(pn.find("<tools>") == std::string::npos && pn.find("get_weather") == std::string::npos && none.calls == 0,
                std::string("server: ") + fmt + " tool_choice none renders no tools block (prompt has no <tools>)");
-        const Out au = ask(r, "{" + msgs + "," + tools + ",\"tool_choice\":\"auto\",\"max_tokens\":64}");
+        const Out au = ask(r, "{" + msgs + "," + tools + ",\"tool_choice\":\"auto\",\"max_tokens\":200}");
         const std::string pa = last_prompt(rec);
         expect(pa.find("<tools>") != std::string::npos && pa.find("get_weather") != std::string::npos && au.calls == 1,
                std::string("server: ") + fmt + " tool_choice auto still renders the tools and returns the call");
