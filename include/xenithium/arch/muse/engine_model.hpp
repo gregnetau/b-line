@@ -161,6 +161,7 @@ class EngineModel final : public core::StepModel {
   int kv_page_tokens() const override { return 64; }
   bool kv_fork_shares() const override;
   uint64_t kv_spill(int slot, int64_t tokens) override;
+  uint64_t kv_spill_for(int slot, int64_t tokens, uint64_t snap_key) override;
   bool kv_restore(int slot, uint64_t key, int64_t tokens) override;
 
   // Multimodal vision embedding store (host RAM, 0 GPU VRAM; nullptr = text-only mode).

@@ -827,15 +827,33 @@ struct EngineModel::Impl {
     }
   }
 
-  void ram_evict_to_fit(size_t need_bytes) {
-    while (ram_cap > 0 && ram_bytes + need_bytes > ram_cap && !ram_order.empty()) {
-      const uint64_t old_k = ram_order.front();
-      ram_order.pop_front();
-      auto it = ram_recs.find(old_k);
-      if (it == ram_recs.end()) continue;
+  // Oldest first; a KV image and its snapshot (Meta::companion) leave together. keep: the snapshot of the image being written.
+  void ram_evict_to_fit(size_t need_bytes, uint64_t keep = 0) {
+    auto drop = [&](uint64_t k) {
+      auto it = ram_recs.find(k);
+      if (it == ram_recs.end()) return;
       ram_bytes -= it->second.data.size();
       ram_recs.erase(it);
       ++ram_evictions;
+    };
+    for (size_t i = 0; ram_cap > 0 && ram_bytes + need_bytes > ram_cap && i < ram_order.size();) {
+      const uint64_t k = ram_order[i];
+      if (keep != 0 && k == keep) {
+        ++i;
+        continue;
+      }
+      ram_order.erase(ram_order.begin() + static_cast<std::ptrdiff_t>(i));
+      const auto it = ram_recs.find(k);
+      if (it == ram_recs.end()) continue;
+      const uint64_t partner = it->second.meta.companion;
+      drop(k);
+      if (partner != 0 && partner != keep) drop(partner);
+      for (auto r = ram_recs.begin(); r != ram_recs.end();) {
+        const uint64_t rk = r->first;
+        const bool mine = r->second.meta.companion == k;
+        ++r;
+        if (mine) drop(rk);
+      }
     }
   }
 
@@ -4700,7 +4718,9 @@ size_t EngineModel::spill_record_bytes(int64_t tokens) const {
   return impl_->spill_payload_bytes_for_pages(impl_->active_glob_pages(tokens));
 }
 
-uint64_t EngineModel::kv_spill(int slot, int64_t tokens) {
+uint64_t EngineModel::kv_spill(int slot, int64_t tokens) { return kv_spill_for(slot, tokens, 0); }
+
+uint64_t EngineModel::kv_spill_for(int slot, int64_t tokens, uint64_t snap_key) {
   if (!impl_->spill_enabled || slot < 0 || slot >= impl_->num_slots || tokens <= 0) return 0;
   const int n_glob = impl_->active_glob_pages(std::min(tokens, impl_->max_ctx));
   if (n_glob <= 0) return 0;
@@ -4709,6 +4729,7 @@ uint64_t EngineModel::kv_spill(int slot, int64_t tokens) {
   const size_t glob_shard_bytes = static_cast<size_t>(n_glob) * impl_->glob_page_shard_bytes;
   model::KvSpill::Meta meta;
   meta.kind = model::KvSpill::kSlotKv;
+  meta.companion = snap_key;  // the cap keeps or evicts the two together
   meta.slot = slot;
   meta.pos = tokens;
   meta.aux[0] = n_glob;
@@ -4730,7 +4751,9 @@ uint64_t EngineModel::kv_spill(int slot, int64_t tokens) {
     for (size_t ri = 0; ri < n_reps; ++ri)
       impl_->collect_glob_spans(impl_->kv_reps[ri], slot, n_glob, dst_p + ri * glob_shard_bytes, spans[ri]);
     if (!impl_->dma_spans_parallel(impl_->kv_reps, spans, /*d2h=*/true)) return 0;
-    impl_->ram_evict_to_fit(rec.data.size());
+    impl_->ram_evict_to_fit(rec.data.size(), snap_key);
+    if (snap_key != 0 && !impl_->ram_recs.count(snap_key)) return 0;  // no image without its snapshot
+    if (impl_->ram_cap > 0 && impl_->ram_bytes + rec.data.size() > impl_->ram_cap) return 0;  // no room beside its snapshot
     impl_->ram_bytes += rec.data.size();
     impl_->ram_recs.emplace(key, std::move(rec));
     impl_->ram_order.push_back(key);
