@@ -667,7 +667,9 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
   // block ends when the model says so itself - then the engine never touches this request again.
   if (r.think_left >= 0) {
     if (!forced) {
-      --r.think_left;
+      const size_t at = static_cast<size_t>(r.generated) - 1;
+      if (r.think_left > 0) --r.think_left;  // (a budget of 0: closed at once, not unlimited)
+      if (at < cfg_.thinking_open.size() ? tok != cfg_.thinking_open[at] : false) r.think_left = -1;  // the reply does not start with reasoning
       if (tok == cfg_.thinking_end) r.think_left = -1;  // the model closed its reasoning: no cut
     } else if (r.think_force.empty())
       r.think_left = -1;  // the engine's close is out: the block is closed, the rest is the answer
@@ -683,6 +685,7 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
 
 bool BatchEngine::think_due(const Req &r) const {
   if (!think_open(r)) return false;
+  if (r.generated < static_cast<int>(cfg_.thinking_open.size())) return false;  // still in the opening
   if (r.think_left <= 0) return true;  // the budget's reasoning tokens are out
   // The other half of the failure this feature fixes: a request that reasons until `max_tokens` runs dry answers with
   // nothing. When what is left cannot hold the close and a real answer, close now.

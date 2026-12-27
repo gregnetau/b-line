@@ -216,6 +216,16 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
     bc.thinking_close = tok.encode(o.thinking_end_str);
     bc.thinking_end = tok.token_id("</think>");
     if (bc.thinking_end < 0) bc.thinking_end = tok.token_id("</think:opensource>");  // Hy4.1
+    if (const int32_t eom = tok.token_id("<|eom|>"); bc.thinking_end < 0 && eom >= 0 && tok.token_id("<|message|>") >= 0) {
+      // Muse-Glimmer: reasoning is a message to "self" that <|eom|> ends; the model opens the next one (its answer) itself. The closing
+      // text goes without the "</think>" its vocabulary does not have.
+      std::string close = o.thinking_end_str;
+      if (const size_t p = close.find("</think>"); p != std::string::npos) close.erase(p);
+      while (!close.empty() && close.back() == '\n') close.pop_back();
+      bc.thinking_close = tok.encode(close);
+      bc.thinking_open = tok.encode(" to=self<|message|>");
+      bc.thinking_end = eom;
+    }
   }
   return bc;
 }

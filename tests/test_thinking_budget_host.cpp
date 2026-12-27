@@ -247,6 +247,7 @@ struct Cfg {
   int budget = 0;
   int max_tokens = 20;
   bool reasoning_open = true;
+  std::vector<int32_t> open = {};  // BatchConfig::thinking_open
   int depth = 0;
   bool stop_in_close = false;
   int req_budget = -2;  // SamplingParams::thinking_budget (-2 = the engine-wide one)
@@ -274,6 +275,7 @@ Ran run_one(const Cfg &c) {
   bc.thinking_budget = c.budget;
   if (c.budget > 0) {
     bc.thinking_close = kClose;
+    bc.thinking_open = c.open;
     bc.thinking_end = kEnd;
   }
   core::BatchEngine e(fm, bc);
@@ -332,6 +334,16 @@ void test_budget_off() {
   const Ran d = run_one(Cfg{.kind = ScriptModel::kAnswers, .budget = 8, .reasoning_open = false});
   expect(d.out == repeated(kAnsA, 20) && d.cuts == 0,
          "budget 8: a request whose prompt does not end inside its reasoning block is untouched (" + hex(d.out) + ")");
+}
+
+// A model that opens its reasoning itself (Muse-Glimmer): counted only when the reply starts that way; a budget of 0 closes at once.
+void test_opening() {
+  const Ran a = run_one(Cfg{.budget = 8, .max_tokens = 20, .open = {kReason, kReason}});
+  expect(a.out == cat(cat(repeated(kReason, 8), {kCloseText, kEnd}), repeated(kReason, 10)) && a.cuts == 1, "opening matched: cut at the budget (" + hex(a.out) + ")");
+  const Ran b = run_one(Cfg{.budget = 8, .max_tokens = 20, .open = {kReason, kAnsA}});
+  expect(b.out == repeated(kReason, 20) && b.cuts == 0, "opening not matched: the reply is left alone (" + hex(b.out) + ")");
+  const Ran c = run_one(Cfg{.budget = 8, .max_tokens = 20, .req_budget = 0});
+  expect(c.cuts == 1 && c.out == cat(cat(repeated(kReason, 1), {kCloseText, kEnd}), repeated(kReason, 17)), "a request's budget of 0 closes at once (" + hex(c.out) + ")");
 }
 
 // ---- the cut -----------------------------------------------------------------------------------------------------------
@@ -487,7 +499,8 @@ void test_options() {
 int main() {
   std::printf("== thinking-budget gate ==\n");
   try {
-    test_budget_off();
+    test_opening();
+  test_budget_off();
     test_cut_at_budget();
     test_cut_for_answer_headroom();
     test_per_request_budget();

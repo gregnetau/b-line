@@ -535,6 +535,9 @@ struct BatchConfig {
   // with a structured-output constraint should close with the bare thinking_end token only (it gets the whole close).
   int thinking_budget = 0;
   std::vector<int32_t> thinking_close;  // --thinking-end-str encoded with the checkpoint's tokenizer (empty = no cut)
+  // The tokens a reply opens its reasoning with, when the model writes them itself (Muse-Glimmer: " to=self<|message|>"; empty =
+  // the prompt ends inside the block). A reply that opens another way does not reason: its request is left alone.
+  std::vector<int32_t> thinking_open;
   int32_t thinking_end = -1;            // the id of "</think>" (the block's own end; -1: the tokenizer has no such token)
   static constexpr int kThinkingHeadroom = 8;  // answer tokens the close must leave room for
   // KV lending vs the prefix cache (qwen38, StepModel::kv_blocks_lend). lend_park_s: a parked sequence holding pages above
