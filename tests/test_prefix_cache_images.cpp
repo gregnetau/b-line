@@ -551,6 +551,52 @@ void test_batch_engine_post_image_cache() {
   eng.stop();
 }
 
+// A store full of turn marks (every chat turn leaves one) still takes the chunk snapshots of a long prompt: old turns make
+// room, the newest two marks stay.
+void test_marks_make_room_for_chunks() {
+  ScriptedVisionModel m(/*slots=*/2, /*snap_cap=*/4, /*align=*/16, /*chunk=*/32);
+  core::BatchConfig cfg;
+  cfg.prefix_cache = true;
+  cfg.prefix_min_tokens = 16;
+  cfg.prefix_mark_min = 16;
+  cfg.prefix_live = false;
+  cfg.prefix_share = false;
+  cfg.eos_ids = {kEos};
+  core::BatchEngine eng(m, cfg);
+  Collector col;
+  eng.start(&col);
+  auto ask = [&](uint64_t id, const std::vector<int32_t> &p, int mark) {
+    core::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 2;
+    sp.prefix_mark = mark;
+    eng.submit(id, p, sp);
+    auto r = col.wait(id);
+    expect(r.finish == core::Finish::length && r.tokens == m.reference_greedy(p, 2), "marks: request " + std::to_string(id) + " matches the reference");
+    return r;
+  };
+  std::vector<int32_t> p = make_text(48, 20);
+  for (uint64_t t = 1; t <= 6; ++t) {
+    const auto more = make_text(32, static_cast<int32_t>(30 + 40 * t));
+    p.insert(p.end(), more.begin(), more.end());
+    ask(t, p, static_cast<int>(p.size()) - 16);  // a snapshot at every turn's mark
+  }
+  const int tip = static_cast<int>(p.size()) - 16;
+  auto longer = p;
+  const auto text = make_text(160, 300);
+  longer.insert(longer.end(), text.begin(), text.end());
+  m.clear_trace();
+  ask(20, longer, -1);  // five chunks with no mark
+  bool past = false;
+  for (int64_t pos : m.snap_positions_taken()) past |= pos > tip + 64;
+  expect(past, "marks: a store full of marks takes a long prompt's chunk snapshots");
+  auto other = longer;  // the same prompt with another end: goes on from a chunk's snapshot, not from the last turn
+  other.back() = 7;
+  expect(ask(21, other, -1).cached > tip, "marks: the shared part of the long prompt is a cache hit");
+  expect(ask(22, p, tip).cached >= tip - 32, "marks: the last turn's mark was kept");
+  eng.stop();
+}
+
 void test_batch_engine_two_images_and_mid_image_clamp() {
   ScriptedVisionModel m(/*slots=*/2, /*snap_cap=*/16, /*align=*/16, /*chunk=*/32);
   m.bind_virtual_range(static_cast<int32_t>(kVocab + 0), 32, 301);    // Img1 (turn 1)
@@ -845,7 +891,8 @@ int main() {
     test_sha256_and_media_hashes();
     test_media_lcp2_and_clamps();
     test_batch_engine_post_image_cache();
-    test_batch_engine_two_images_and_mid_image_clamp();
+    test_marks_make_room_for_chunks();
+  test_batch_engine_two_images_and_mid_image_clamp();
     test_kv_spill_index_and_engine_reload();
     test_media_emb_lru_cache();
     test_media_emb_cache_env();

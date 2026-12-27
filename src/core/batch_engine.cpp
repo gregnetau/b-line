@@ -2483,8 +2483,14 @@ void BatchEngine::pc_park(Req &r, Finish f) {
 // whose removal leaves the smallest gap relative to its distance from the newest (so snapshots thin out geometrically
 // away from where the sequence is: an edit near its end recomputes little, one near its start up to about its distance).
 size_t BatchEngine::pc_victim(const SlotCache &c) const {
+  const size_t k = pc_spare(c);
+  return k < c.snaps.size() ? k : 0;  // every one kept: the oldest
+}
+
+// The same, or c.snaps.size() when every one is kept.
+size_t BatchEngine::pc_spare(const SlotCache &c) const {
   const size_t n = c.snaps.size();
-  if (n <= 1) return 0;
+  if (n <= 1) return n;
   std::vector<bool> keep(n, false);
   keep[n - 1] = true;
   for (size_t i = n, marks = 0; i-- > 0 && marks < 2;)
@@ -2498,7 +2504,7 @@ size_t BatchEngine::pc_victim(const SlotCache &c) const {
     const double v = (hi - lo) / (tip - lo + 1.0);
     if (v < cost) cost = v, best = i;
   }
-  return best < n ? best : 0;  // every one kept: the oldest
+  return best;
 }
 
 // prefix_slot_reserve: another slot's newest snapshot (the furthest point its sequence continues from: on a parked slot
@@ -2542,7 +2548,25 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
       return true;
     }
   }
-  if (!mark) return false;
+  if (!mark) {
+    // every one held is a mark: a plain snapshot takes the place of one that thinning would drop next (pc_spare: none of a slot's newest
+    // two marks, nor its newest), of the least recently used slot. Else a store full of old turns refuses every chunk's snapshot, and
+    // a prompt that is cancelled or shared half way starts over from its last turn.
+    int vs = -1;
+    for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
+      const SlotCache &c = pc_[static_cast<size_t>(s)];
+      const size_t k = pc_spare(c);
+      if (k >= c.snaps.size() || pc_reserved(s, k, current)) continue;
+      if (vs < 0 || (s != current && (vs == current || c.tick < pc_[static_cast<size_t>(vs)].tick))) vs = s;
+    }
+    if (vs < 0) return false;
+    SlotCache &c = pc_[static_cast<size_t>(vs)];
+    const size_t k = pc_spare(c);
+    m_.snap_free(c.snaps[k].id);
+    c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
+    --pc_count_;
+    return true;
+  }
   // the snapshot slot s gives up (pc_victim; with prefix_slot_reserve the oldest unreserved one when that is reserved);
   // n = none it may give
   auto pick = [&](int s) {

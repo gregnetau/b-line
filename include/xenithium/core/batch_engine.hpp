@@ -926,6 +926,7 @@ class BatchEngine final : public Engine {
   Req *pc_leader(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
   size_t pc_victim(const SlotCache &c) const;
+  size_t pc_spare(const SlotCache &c) const;
   bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot holding pages; false: none
   // KV lending: parked sequences above the lend keep dropped (BatchConfig::lend_park_s / lend_pressure)
   void lend_park_timeout();
