@@ -832,7 +832,7 @@ SYCL_ESIMD_FUNCTION inline void qat_store(ei::simd<float, 256> x, int8_t *dst, f
   ei::simd<float, kFastGroups> sv = ei::slm_block_load<float, kFastGroups>(0), rv = ei::slm_block_load<float, kFastGroups>(kFastGroups * 4);
   rv.merge(0.f, ei::simd<int32_t, kFastGroups>(0, 1) >= ng);
   ei::simd<bf16, kFastGroups> rb = rv;
-  int at = 0;  // ng floats: 16, 8, 4, 2, 1
+  int at = 0;  // ng floats: 16, 16, 8, 4, 2, 1
   auto put = [&]<int N>() SYCL_ESIMD_FUNCTION {
     if (ng - at >= N) {
       ei::simd<float, N> v;
@@ -845,6 +845,10 @@ SYCL_ESIMD_FUNCTION inline void qat_store(ei::simd<float, 256> x, int8_t *dst, f
   if (ng >= 16) {
     ei::block_store<float, 16>(sa, sv.template select<16, 1>(0));
     at = 16;
+  }
+  if (ng >= 32) {
+    ei::block_store<float, 16>(sa + 16, sv.template select<16, 1>(16));
+    at = 32;
   }
   put.template operator()<8>(), put.template operator()<4>(), put.template operator()<2>(), put.template operator()<1>();
   ei::block_store<uint32_t, 8>(reinterpret_cast<uint32_t *>(rs), rb.template bit_cast_view<uint32_t>().template select<8, 1>(0).read());
