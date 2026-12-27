@@ -218,6 +218,7 @@ struct EngineModel::Impl {
     bool row_split = false;
     int32_t *page_table_loc = nullptr, *page_table_glob = nullptr, *pos_word_d = nullptr;
     bf16 *res = nullptr, *xn = nullptr, *q_b = nullptr, *attn_b = nullptr, *ffn_b = nullptr, *ob = nullptr;
+    bf16 *pf_xn = nullptr, *pf_feat = nullptr;  // the same for the QSA key input, and the drafter's taps (copied back at the end)
     bf16 *pf_res = nullptr;  // XEN_MUSE_PARTS: a split call's residual and next-layer prequant (swapped with res / qat_* in its parts)
     int8_t *pf_aq = nullptr;
     float *pf_sa = nullptr;
@@ -2429,7 +2430,7 @@ struct EngineModel::Impl {
 
   // XEN_MUSE_PARTS: split calls are available (the wave path's static requirements).
   bool parts_available() {
-    return part_env && C == 4 && !row_split && lane_n > 0 && wave_n > 0 && qat_on && qat_onednn && !mix_on && !debug && !prof && !cap_on &&
+    return part_env && C == 4 && !graft && !row_split && lane_n > 0 && wave_n > 0 && qat_on && qat_onednn && !mix_on && !debug && !prof && !cap_on &&
            cfg.hidden % 256 == 0 && cfg.hidden / 256 <= 64 && !std::getenv("XEN_MUSE_NO_FUSE_NORM") && !std::getenv("XEN_MUSE_NO_FUSE_PAIR_NORM") &&
            wave_layers_ready();
   }
@@ -2445,6 +2446,9 @@ struct EngineModel::Impl {
       const size_t maxKa = static_cast<size_t>(std::max({D, cfg.heads * cfg.head_dim / C, mlp_il_max}));
       const size_t maxNga = maxKa / 256, maxNgPada = (maxNga + 15) & ~static_cast<size_t>(15);
       S.pf_res = alloc<bf16>(c, R * D);
+      if (kvqsa) S.pf_xn = alloc<bf16>(c, R * D);  // a part's last layer leaves the next global layer's key input there
+      // a chain of more than 16 rows (copy lookup, a wide tree sent as a chain) captures its taps as a prompt call does
+      if (dflash && std::max(copy_max_rows, wide_tree_rows) > 16) S.pf_feat = alloc<bf16>(c, R * static_cast<size_t>(dflash->feat_cols()));
       S.pf_aq = alloc<int8_t>(c, R * maxKa);
       S.pf_sa = alloc<float>(c, R * maxNga);
       S.pf_rs = alloc<bf16>(c, R * maxNgPada);
@@ -2460,6 +2464,7 @@ struct EngineModel::Impl {
       for (int c = 0; c < m.C; ++c) {
         CardState &S = m.cs[static_cast<size_t>(c)];
         std::swap(S.res, S.pf_res);
+        if (S.pf_xn) std::swap(S.xn, S.pf_xn);
         std::swap(S.qat_aq, S.pf_aq);
         std::swap(S.qat_sa, S.pf_sa);
         std::swap(S.qat_rs, S.pf_rs);
@@ -2809,7 +2814,7 @@ struct EngineModel::Impl {
                 gpu::rmsnorm_rows(q, S.res + static_cast<size_t>(r0) * D, w.in_norm, D, cfg.rms_eps, m, S.xn + static_cast<size_t>(r0) * D, true);
                 kernels::onednn_qat_g256_quant_rowsum(q, S.xn + static_cast<size_t>(r0) * D, m, D, aqp(c, r0), sap(c, r0), rsp(c, r0));
               } else if (dflash && sp.feat_mode != 0 && feat_of[static_cast<size_t>(l - 1)] >= 0) {
-                bf16 *fd = sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c);
+                bf16 *fd = parted && S.pf_feat ? S.pf_feat : sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c);
                 dflash->capture(c, q, feat_of[static_cast<size_t>(l - 1)], S.res + static_cast<size_t>(r0) * D, m, fd + static_cast<size_t>(r0) * fcols);
               }
               if (kvqsa) {
@@ -4121,6 +4126,10 @@ bool EngineModel::prefill_advance(int layers) {
   m.part.l = l1;
   if (l1 < m.cfg.layers) return false;
   m.part.active = false;
+  if (m.dflash && m.cs[0].pf_feat)
+    for (int c = 0; c < m.C; ++c)
+      m.fab.compute(static_cast<size_t>(c)).memcpy(m.dflash->prefill_features(c), m.cs[static_cast<size_t>(c)].pf_feat,
+                                                   static_cast<size_t>(m.part.n) * static_cast<size_t>(m.dflash->feat_cols()) * sizeof(bf16));
   prefill_post(m.part.slot, m.part.n, m.part.p0, nullptr, std::chrono::steady_clock::now());
   return true;
 }
