@@ -3750,7 +3750,11 @@ int EngineModel::step_rows_at(int sequences) const {
   return impl_->dflash ? (sequences == 1 ? impl_->wide_tree_rows : impl_->step_rows_for(sequences)) : impl_->num_slots;
 }
 int EngineModel::seg_rows_max() const { return impl_->dflash ? impl_->wide_tree_rows : 1; }
-int EngineModel::lookup_seg_rows_max() const { return (impl_->dflash && impl_->copy_max_rows > 16) ? impl_->copy_max_rows : 0; }
+int EngineModel::lookup_seg_rows_max() const {
+  if (!impl_->dflash || impl_->copy_max_rows <= 16) return 0;
+  // (a longer verify does not stage its QSA keys, so a partly accepted one would leave the open block's keys unwritten)
+  return impl_->kvqsa ? std::min(impl_->copy_max_rows, static_cast<int>(MuseKvQsa::kMaxDecodeRows)) : impl_->copy_max_rows;
+}
 bool EngineModel::has_drafter() const { return impl_->dflash != nullptr; }
 int EngineModel::prefill_chunk() const { return impl_->rows_max; }
 int64_t EngineModel::position() const { return impl_->pos[0]; }
