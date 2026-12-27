@@ -115,6 +115,18 @@ struct EngineModel::Impl {
   bool lanes_ran = false;  // this run() used the lanes: lane_check() before its result is read
   size_t lane_stride_b = 0;
   uint32_t lane_use = 0;
+  // The flags' values repeat after 4,094 uses, and a lane that no call used in between still holds its last one: before that can match,
+  // the flags are cleared. At the start of a call, every card idle.
+  uint32_t lane_clear_at = 3800;
+  void lane_flags_refresh() {
+    if (static_cast<int32_t>(lane_use - lane_clear_at) < 0) return;
+    for (size_t c = 0; c < lx.size(); ++c) {
+      if (lx[c].side) lx[c].side->wait();
+      fab.compute(c).wait();
+    }
+    for (size_t c = 0; c < lx.size(); ++c) fab.compute(c).memset(lx[c].flags, 0, kLaneFlagWords * 4).wait();
+    lane_clear_at = lane_use + 3800;
+  }
   struct LaneCard {
     uint8_t *send1 = nullptr, *send2 = nullptr;
     uint8_t *recv1[2] = {nullptr, nullptr}, *recv2[2] = {nullptr, nullptr};
@@ -2467,6 +2479,7 @@ struct EngineModel::Impl {
     const int D = cfg.hidden;
     if (!on || C != 4 || lx.size() != 4 || row_split || D % 512 != 0 || m < 64 || m > rows_max || fab.host_staged() || !cs[0].df_part || !cs[0].df_t) return false;
     const size_t B = lane_stride_b, qb = static_cast<size_t>(m) * (B / 4);
+    lane_flags_refresh();
     const uint32_t use = lane_use;
     lane_use += 2;  // (the parity alternates from call to call through the wave's even count: two values keep it even)
     lanes_ran = true;
@@ -2682,6 +2695,7 @@ struct EngineModel::Impl {
       const int N = static_cast<int>(cut.size()) - 1;
       lanes_ran = true;
       // a split call keeps its first part's flag base (the parts' flag values are the whole call's)
+      if (pl0 == 0) lane_flags_refresh();
       const uint32_t ubase = pl0 == 0 ? lane_use : part.ubase;
       if (pl0 == 0) {
         lane_use += 2u * static_cast<uint32_t>(cfg.layers);
