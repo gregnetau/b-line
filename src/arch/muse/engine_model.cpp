@@ -3784,13 +3784,14 @@ int64_t EngineModel::snapshot_bytes(const Config &c, int prefill_chunk, const st
   const int64_t sn = ring_pages * 64 * hkv_l;
   int64_t per_layer = 0;
   if (kv == "int4") per_layer = n + sn * 4 * static_cast<int64_t>(sizeof(uint32_t));
-  else if (kv == "int8") per_layer = 2 * n + 2 * sn * static_cast<int64_t>(sizeof(float));
+  else if (kv == "int8" || kv == "int4-swa8")  // (int4-swa8: the rings are int8)
+    per_layer = 2 * n + 2 * sn * static_cast<int64_t>(sizeof(float));
   else per_layer = 2 * n * static_cast<int64_t>(sizeof(bf16));
   int64_t total = int64_t{C} * int64_t{c.n_local} * per_layer;
-  // Conservative upper bound for DFlash-2 5-layer context ring (2048+16 tokens, 8 KV heads split across TP)
+  // DFlash-2's 5-layer context ring (DFlash::ring_: a 2,048-token window + 128 = 2,176 tokens, 8 KV heads split across TP)
   if (with_drafter) {
     const int64_t df_hkv_l = std::max(1, 8 / C);
-    total += int64_t{C} * 5 * 2 * 2064 * df_hkv_l * 128 * static_cast<int64_t>(sizeof(bf16));
+    total += int64_t{C} * 5 * 2 * 2176 * df_hkv_l * 128 * static_cast<int64_t>(sizeof(bf16));
   }
   return total;
 }
