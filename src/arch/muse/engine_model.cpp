@@ -325,6 +325,7 @@ struct EngineModel::Impl {
   };
   struct PrefillCall {
     int slot = -1, layer = 0;
+    int32_t next = -1;
     int64_t pos0 = 0;
     std::vector<int32_t> tokens;
     std::vector<ImageEmbedSpan> images;
@@ -2534,6 +2535,14 @@ struct EngineModel::Impl {
     static const bool on = env_on("XEN_MUSE_PF_BF16");
     return on && (C == 2 ? kv_i4 || kv_i8 : pf_rs() && kv_i4 && !kv_swa_i8);
   }
+  // A prompt call that more prompt follows (next >= 0) leaves three things behind: every layer's K / V, the drafter's taps
+  // and its place. The last layer's output is none of them, so its attention, both its MLP matmuls, its two exchanges and the
+  // head are left out; on the wave path a prompt's last call runs them for the lane that holds the row to sample alone.
+  // The K / V and the sampled row are the same bits. XEN_MUSE_PF_SKIP_TAIL=0 runs everything.
+  bool skip_tail() const {
+    static const bool on = [] { const char *e = std::getenv("XEN_MUSE_PF_SKIP_TAIL"); return !e || std::string(e) != "0"; }();
+    return on && !cap_on && !debug && !prof && !(dflash && feat_of[static_cast<size_t>(cfg.layers - 1)] >= 0);
+  }
   bool parts_or_wave_possible() { return (C == 2 || C == 4) && !row_split && lane_n > 0 && wave_n > 0 && wave_layers_ready(); }
 
   // The wave path's per-layer requirements (run()'s wave_ok over every layer and card), checked once.
@@ -2661,6 +2670,7 @@ struct EngineModel::Impl {
     const int32_t *row_rope_pos = nullptr;  // [n_segs * seg_m] (when multi_slot && is_tree)
     const std::vector<ImageEmbedSpan> *img_spans = nullptr;  // host bf16 image embeddings injected into S.res after embed_norm
     int layer_begin = 0, layer_end = -1;  // [begin, end); -1 = the last layer
+    bool row_read = true;                 // false = a prompt call that more prompt follows: nobody reads its last row (skip_tail)
     PrefillCall *part = nullptr;          // split prompt's saved fused-QAT readiness and private draft features
   };
 
@@ -2674,6 +2684,8 @@ struct EngineModel::Impl {
     const int Vl = tp_col ? V / C : V;
     // XEN_MUSE_PARTS: a part of a split call runs layers [pl0, pl1) on the wave path (the embedding in the first part, the head in the last)
     const bool parted = sp.part_l1 >= 0;
+    const bool tail_skips = !sp.decode_head && !sp.multi_slot && !sp.is_tree && skip_tail();
+    const bool tail_unread = tail_skips && !sp.row_read;
     const int pl0 = parted ? sp.part_l0 : 0, pl1 = parted ? sp.part_l1 : cfg.layers;
     const bool part_more = parted && pl1 < cfg.layers;
     if (parted && (sp.multi_slot || sp.decode_head || pl0 < 0 || pl1 <= pl0 || pl1 > cfg.layers))
@@ -2942,6 +2954,9 @@ struct EngineModel::Impl {
       auto stage = [&](int i, int l, int k) {
         const int r0 = cut[static_cast<size_t>(i)], m = cut[static_cast<size_t>(i) + 1] - r0;
         if (m <= 0) return;
+        // skip_tail: this lane's last layer stops at its K / V (the cards agree on it: no lane sends what another does not wait for)
+        const bool kv_only = tail_skips && l + 1 == cfg.layers && !muse_prefill_tail_needed(!sp.row_read, r0 + m, rows);
+        if (kv_only && k >= 2) return;
         const bool local = cfg.local[static_cast<size_t>(l)] != 0;
         const uint32_t use = ubase + 2u * static_cast<uint32_t>(l) + (k >= 5 ? 1u : 0u);
         for (int c = 0; c < C; ++c) {
@@ -2993,6 +3008,7 @@ struct EngineModel::Impl {
                 gpu::qk_prep(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k[static_cast<size_t>(l)], S.kv_v[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl,
                              HD, cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], nullptr, nullptr, posw, nullptr, QKVGl_w, QKVGl_w,
                              QKVGl_w, sid, spg, nullptr, nullptr, nullptr, pt);
+              if (kv_only) break;
               kernels::GqaShape as;
               as.hidden = D; as.q_heads = Hl; as.kv_heads = KVHl; as.cards = 1; as.card = 0; as.eps = cfg.rms_eps;
               as.kv = lay_i4 ? kernels::QsaKv::i4 : lay_i8 ? kernels::QsaKv::i8 : kernels::QsaKv::bf16;
@@ -3191,6 +3207,13 @@ struct EngineModel::Impl {
       }
       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.qkprep_ms += ms(t0, t1); t0 = t1; }
       barrier();  // TP2 row split: both cards' KV rows (own + peer writes) before either attention reads them
+      if (tail_unread && l + 1 == cfg.layers) {
+        if (!local && kvqsa && !rs)
+          if (const int gi = kvqsa->global_index(l); gi >= 0)
+            for (int c = 0; c < C; ++c)
+              kvqsa->prefill_keys(c, fab.compute(static_cast<size_t>(c)), gi, sp.slot0, pos0_single, cs[static_cast<size_t>(c)].rows_c, cs[static_cast<size_t>(c)].xn);
+        break;
+      }
       for (int c = 0; c < C; ++c) {
         CardState &S = cs[static_cast<size_t>(c)];
         const int cnt = S.rows_c;
@@ -3692,6 +3715,15 @@ struct EngineModel::Impl {
       return;
     }
     if (part_more) return;  // a split call's part before the last: its rows stay in the part buffers, no head yet
+    if (tail_unread) {
+      for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+      lane_check();
+      last_pick = -1;
+      picks_n = 0;
+      logits_on_device = false;
+      verify_logits_in_gu = false;
+      return;
+    }
     if (sp.decode_head) {
       const int fT = fetch_arm;
       fetch_arm = -1;
@@ -3780,11 +3812,12 @@ struct EngineModel::Impl {
     verify_logits_in_gu = false;
   }
 
-  PrefillCall make_prefill(int slot, const int32_t *tokens, int n) {
+  PrefillCall make_prefill(int slot, const int32_t *tokens, int n, int32_t next) {
     if (slot < 0 || slot >= num_slots) fail("prefill: slot " + std::to_string(slot) + " outside 0.." + std::to_string(num_slots - 1));
     if (n < 1 || n > rows_max || !tokens) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(rows_max));
     PrefillCall call;
     call.slot = slot;
+    call.next = next;
     call.pos0 = pos[static_cast<size_t>(slot)];
     check_context(call.pos0, n, max_ctx);
     if (!image_rows(tokens, n, call.tokens, call.images)) call.tokens.assign(tokens, tokens + n);
@@ -3823,6 +3856,7 @@ struct EngineModel::Impl {
     sp.layer_begin = call.layer;
     sp.layer_end = call.layer + std::min(std::max(1, layers), cfg.layers - call.layer);
     sp.part = &call;
+    sp.row_read = call.next < 0;
     swap_prefill_scratch();
     try {
       run(sp);
@@ -4103,7 +4137,6 @@ void EngineModel::set_engram_graft(engram_graft::GraftLayer *graft) {
 
 void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
   if (impl_->pending_prefill || impl_->part.active) fail("prefill while a split prompt is pending");
-  (void)next;
   if (slot < 0 || slot >= impl_->num_slots) fail("prefill: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
   if (n < 1 || n > impl_->rows_max) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(impl_->rows_max));
   std::vector<int32_t> clean_toks;
@@ -4123,6 +4156,7 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) 
   sp.slot0 = slot;
   sp.tokens = has_img ? clean_toks.data() : tokens;
   sp.img_spans = has_img ? &img_spans : nullptr;
+  sp.row_read = next < 0;
   static const bool ctime = std::getenv("XEN_MUSE_PF_WAVE_TIME") != nullptr;
   const auto tc0 = std::chrono::steady_clock::now();
   impl_->run(sp);
@@ -4167,7 +4201,7 @@ void EngineModel::prefill_begin(int slot, const int32_t *tokens, int n, int32_t 
   Impl &m = *impl_;
   if (m.pending_prefill || m.part.active) fail("prefill_begin while a split prefill call is pending");
   if (m.tp1_parts_available()) {
-    m.pending_prefill = m.make_prefill(slot, tokens, n);
+    m.pending_prefill = m.make_prefill(slot, tokens, n, next);
     return;
   }
   if (!m.parts_available()) fail("prefill_begin: split prefill unavailable");
@@ -4219,6 +4253,7 @@ bool EngineModel::prefill_advance(int layers) {
   sp.slot0 = m.part.slot;
   sp.tokens = m.part.toks.data();
   sp.img_spans = m.part.spans.empty() ? nullptr : &m.part.spans;
+  sp.row_read = m.part.next < 0;
   try {
     m.run(sp);
     // A part before the last drains here: its device time lands in its wall time (the engine's cost model times the parts), its send

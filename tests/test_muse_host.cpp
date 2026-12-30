@@ -331,6 +331,9 @@ void test_muse_v152_ux_policies() {
     CHECK(!muse_pf_kv_stage_on("1", false, true, false), "PF_KV_STAGE needs XEN_MUSE_KV_HOST=1");
     CHECK(!muse_pf_kv_stage_on("1", true, false, false), "PF_KV_STAGE needs --kv int8");
     CHECK(!muse_pf_kv_stage_on("1", true, true, true), "PF_KV_STAGE is off with the TP2 row split");
+    CHECK(muse_prefill_tail_needed(false, 2048, 2048), "a prompt's last call: the lane with the sampled row runs the whole last layer");
+    CHECK(!muse_prefill_tail_needed(false, 1344, 2048), "a prompt's last call: the lanes before it stop at their K / V");
+    CHECK(!muse_prefill_tail_needed(true, 2048, 2048) && !muse_prefill_tail_needed(true, 704, 2048), "more prompt follows: no lane needs the last layer's output");
   }
 
   // 2. Sibling ../QAT-g256/qat auto-discovery (with & without trailing slash) + defaults + explicit =0 overrides
